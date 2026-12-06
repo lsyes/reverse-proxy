@@ -89,6 +89,29 @@ const ICONS: Record<string, ReactNode> = {
       <path d="M12 9v5M12 17.5v.1" />
     </>
   ),
+  pulse: (
+    <>
+      <path d="M3 12h4l2.5-6 4.5 12 2.5-6H21" />
+    </>
+  ),
+  shield: (
+    <>
+      <path d="M12 3l7 3v5.5c0 4.2-2.8 7.6-7 9.5-4.2-1.9-7-5.3-7-9.5V6l7-3z" />
+      <path d="M9 12l2 2 4-4" />
+    </>
+  ),
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7v5l3.5 2" />
+    </>
+  ),
+  trend: (
+    <>
+      <path d="M4 17l5-5 3.5 3.5L20 8" />
+      <path d="M15 8h5v5" />
+    </>
+  ),
 };
 
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {
@@ -124,17 +147,31 @@ export function Stat({
   value,
   sub,
   tone = "",
+  icon,
+  trend,
 }: {
   label: string;
   value: ReactNode;
   sub?: ReactNode;
   tone?: string;
+  icon?: string;
+  trend?: ReactNode;
 }) {
   return (
     <div className={`stat ${tone}`}>
-      <div className="stat-label">{label}</div>
+      <div className="stat-top">
+        <div className="stat-label">{label}</div>
+        {icon ? (
+          <span className="stat-icon">
+            <Icon name={icon} size={17} />
+          </span>
+        ) : null}
+      </div>
       <div className="stat-value">{value}</div>
-      {sub !== undefined && <div className="stat-sub">{sub}</div>}
+      <div className="stat-bottom">
+        {sub !== undefined && <div className="stat-sub">{sub}</div>}
+        {trend ? <div className="stat-trend">{trend}</div> : null}
+      </div>
     </div>
   );
 }

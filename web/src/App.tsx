@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, getToken, post, setToken } from "./api";
 import { Icon } from "./components";
-import type { Info } from "./types";
+import type { Info, Settings } from "./types";
 import Dashboard from "./pages/Dashboard";
 import Accounts from "./pages/Accounts";
 import Models from "./pages/Models";
@@ -13,13 +13,13 @@ import Logs from "./pages/Logs";
 type Page = "dashboard" | "accounts" | "models" | "keys" | "playground" | "logs" | "settings";
 
 const PAGES: Array<{ id: Page; label: string; icon: string; hint: string }> = [
-  { id: "dashboard", label: "运行概览", icon: "dashboard", hint: "状态与调用量" },
-  { id: "accounts", label: "账号池", icon: "accounts", hint: "多账号轮询" },
-  { id: "models", label: "模型目录", icon: "models", hint: "上游可用模型" },
+  { id: "dashboard", label: "运行概览", icon: "dashboard", hint: "状态总览" },
+  { id: "accounts", label: "账号池", icon: "accounts", hint: "账号调度" },
+  { id: "models", label: "模型目录", icon: "models", hint: "可用模型" },
   { id: "keys", label: "接入密钥", icon: "keys", hint: "客户端鉴权" },
-  { id: "playground", label: "调试台", icon: "play", hint: "直接发起对话" },
-  { id: "logs", label: "调用日志", icon: "logs", hint: "最近 100 条请求" },
-  { id: "settings", label: "设置", icon: "settings", hint: "轮询与刷新策略" },
+  { id: "playground", label: "调试台", icon: "play", hint: "在线测试" },
+  { id: "logs", label: "调用日志", icon: "logs", hint: "请求记录" },
+  { id: "settings", label: "设置", icon: "settings", hint: "服务配置" },
 ];
 
 type Notice = { kind: "ok" | "err"; message: string };
@@ -27,6 +27,7 @@ type Notice = { kind: "ok" | "err"; message: string };
 export default function App() {
   const [token, setTokenState] = useState(getToken());
   const [info, setInfo] = useState<Info | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
   const [page, setPage] = useState<Page>("dashboard");
   const [notice, setNotice] = useState<Notice | null>(null);
   const [booting, setBooting] = useState(true);
@@ -48,10 +49,14 @@ export default function App() {
     }
     let alive = true;
     setBooting(true);
-    api<Info>("/admin/api/info")
-      .then((i) => {
+    Promise.all([
+      api<Info>("/admin/api/info"),
+      api<{ settings: Settings }>("/admin/api/settings"),
+    ])
+      .then(([i, s]) => {
         if (alive) {
           setInfo(i);
+          setSettings(s.settings);
           setBooting(false);
         }
       })
@@ -69,6 +74,7 @@ export default function App() {
   };
 
   const activePage = useMemo(() => PAGES.find((p) => p.id === page)!, [page]);
+  const onSettingsSaved = (next: Settings) => setSettings(next);
 
   if (!token) {
     return <Login onLogin={(t) => setTokenState(t)} />;
@@ -90,17 +96,20 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-mark">WB</div>
-          <div>
+          <div className="brand-copy">
             <div className="brand-name">WorkBuddy</div>
-            <div className="brand-sub">Proxy Console</div>
+            <div className="brand-sub">Proxy Console · v{info.version}</div>
           </div>
         </div>
-        <nav className="nav">
+        <div className="nav-caption">工作台</div>
+        <nav className="nav" aria-label="主导航">
           {PAGES.map((p) => (
             <button
               key={p.id}
               className={`nav-item ${page === p.id ? "active" : ""}`}
               onClick={() => setPage(p.id)}
+              aria-current={page === p.id ? "page" : undefined}
+              title={p.label}
             >
               <span className="nav-icon">
                 <Icon name={p.icon} />
@@ -113,12 +122,14 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <div className="status-line">
-            <span className="dot dot-green" />
-            <span>服务正常</span>
+          <div className="service-card">
+            <div className="status-line">
+              <span className="dot dot-green" />
+              <span>运行正常</span>
+              <span className="service-label">online</span>
+            </div>
+            <div className="mono small truncate">{info.upstream}</div>
           </div>
-          <div className="mono small">{info.upstream}</div>
-          <div className="muted small">v{info.version}</div>
           <button
             className="ghost logout"
             onClick={() => {
@@ -135,16 +146,22 @@ export default function App() {
 
       <main className="main">
         <header className="topbar">
-          <div>
-            <div className="eyebrow">{activePage.hint}</div>
+          <div className="topbar-title">
+            <div className="eyebrow">WorkBuddy Proxy / {activePage.hint}</div>
             <h1>{activePage.label}</h1>
           </div>
           <div className="topbar-right">
+            {settings && (
+              <span className="strategy-pill" title="当前账号调度策略">
+                <Icon name="zap" size={15} />
+                {strategyLabel(settings.rotation_strategy)}
+              </span>
+            )}
             <span className="pill">
               <span className="dot dot-green" />
               已连接
             </span>
-            <span className="mono muted small">{info.bind}</span>
+            <span className="endpoint-chip mono">{info.bind}</span>
           </div>
         </header>
 
@@ -161,7 +178,7 @@ export default function App() {
           {page === "keys" && <Keys notify={notify} />}
           {page === "playground" && <Playground notify={notify} />}
           {page === "logs" && <Logs notify={notify} />}
-          {page === "settings" && <SettingsPage notify={notify} />}
+          {page === "settings" && <SettingsPage notify={notify} onSaved={onSettingsSaved} />}
         </section>
       </main>
 
@@ -197,6 +214,8 @@ function Login({ onLogin, initialError }: { onLogin: (token: string) => void; in
 
   return (
     <div className="login">
+      <div className="login-ambient login-ambient-a" />
+      <div className="login-ambient login-ambient-b" />
       <div className="login-card">
         <div className="login-brand">
           <div className="brand-mark large">WB</div>
@@ -204,6 +223,10 @@ function Login({ onLogin, initialError }: { onLogin: (token: string) => void; in
             <h1>WorkBuddy Proxy</h1>
             <p>多账号轮询 · OpenAI / Anthropic 兼容网关</p>
           </div>
+        </div>
+        <div className="login-caption">
+          <span className="login-rule" />
+          安全管理入口
         </div>
         <label className="field">
           <span>管理令牌</span>
@@ -225,7 +248,18 @@ function Login({ onLogin, initialError }: { onLogin: (token: string) => void; in
           <code>WB_ADMIN_TOKEN</code> 指定。
         </p>
       </div>
-      <div className="login-foot">OpenAI 兼容 · Anthropic 兼容 · SSE 流式转发</div>
+      <div className="login-foot">
+        <span className="dot dot-green" />
+        OpenAI 兼容 · Anthropic 兼容 · SSE 流式转发
+      </div>
     </div>
   );
+}
+
+function strategyLabel(strategy: Settings["rotation_strategy"]) {
+  return {
+    round_robin: "轮询调度",
+    least_recent: "最少使用",
+    weighted: "加权随机",
+  }[strategy];
 }

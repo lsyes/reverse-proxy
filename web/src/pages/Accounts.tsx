@@ -154,6 +154,46 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
 
   return (
     <div className="stack">
+      <div className="page-summary">
+        <div className="summary-item">
+          <span className="summary-icon">
+            <Icon name="accounts" size={18} />
+          </span>
+          <span>
+            <small>账号总数</small>
+            <strong>{accounts.length}</strong>
+          </span>
+        </div>
+        <div className="summary-item">
+          <span className="summary-icon is-green">
+            <Icon name="check" size={18} />
+          </span>
+          <span>
+            <small>当前可用</small>
+            <strong>{accounts.filter((a) => a.status === "active").length}</strong>
+          </span>
+        </div>
+        <div className="summary-item">
+          <span className="summary-icon is-blue">
+            <Icon name="refresh" size={18} />
+          </span>
+          <span>
+            <small>自动续期</small>
+            <strong>{accounts.filter((a) => a.has_refresh_token).length}</strong>
+          </span>
+        </div>
+        <div className="summary-actions">
+          <button className="ghost" onClick={importLocal} disabled={importing}>
+            <Icon name="zap" size={16} />
+            {importing ? "导入中…" : "导入本机账号"}
+          </button>
+          <button className="primary" onClick={() => setShowAdd(true)}>
+            <Icon name="plus" size={16} />
+            添加账号
+          </button>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-head">
           <div>
@@ -161,16 +201,6 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
             <p className="muted">
               每个账号对应一份 WorkBuddy 访问令牌。请求按策略轮询，失败会自动冷却并尝试下一个账号。
             </p>
-          </div>
-          <div className="row-actions">
-            <button className="ghost" onClick={importLocal} disabled={importing}>
-              <Icon name="zap" size={16} />
-              {importing ? "导入中…" : "导入本机账号"}
-            </button>
-            <button className="primary" onClick={() => setShowAdd(true)}>
-              <Icon name="plus" size={16} />
-              添加账号
-            </button>
           </div>
         </div>
 
@@ -187,7 +217,7 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="accounts-table">
+            <table className="accounts-table data-table">
               <thead>
                 <tr>
                   <th>账号</th>

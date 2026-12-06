@@ -60,13 +60,31 @@ export default function Logs({ notify }: { notify: (kind: "ok" | "err", message:
 
   return (
     <div className="stack">
+      <div className="logs-head">
+        <div>
+          <div className="eyebrow">OBSERVABILITY</div>
+          <h2>请求表现一目了然</h2>
+          <p className="muted">汇总最近 100 条请求，用于快速定位延迟、失败与账号切换。</p>
+        </div>
+        <span className={`live-badge ${auto ? "is-active" : ""}`}>
+          <span className="live-dot" />
+          {auto ? "自动刷新中" : "自动刷新已暂停"}
+        </span>
+      </div>
+
       <div className="stats-grid">
-        <Stat label="总请求" value={formatNumber(totals?.requests ?? 0)} sub="自上次清空统计以来" />
+        <Stat
+          label="总请求"
+          value={formatNumber(totals?.requests ?? 0)}
+          sub="自上次清空统计以来"
+          icon="pulse"
+        />
         <Stat
           label="成功率"
           value={`${rate.toFixed(1)}%`}
           tone={rate >= 99 ? "tone-green" : rate >= 95 ? "tone-amber" : "tone-red"}
           sub={`失败 ${formatNumber(totals?.failures ?? 0)} 次`}
+          icon="shield"
         />
         <Stat
           label="Token 消耗"
@@ -74,8 +92,9 @@ export default function Logs({ notify }: { notify: (kind: "ok" | "err", message:
           sub={`输入 ${formatNumber(totals?.prompt_tokens ?? 0)} · 输出 ${formatNumber(
             totals?.completion_tokens ?? 0
           )}`}
+          icon="trend"
         />
-        <Stat label="平均延迟" value={`${avg.toFixed(0)} ms`} sub="含上游排队时间" />
+        <Stat label="平均延迟" value={`${avg.toFixed(0)} ms`} sub="含上游排队时间" icon="clock" />
       </div>
 
       <div className="card">

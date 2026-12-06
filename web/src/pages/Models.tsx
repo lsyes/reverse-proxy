@@ -44,13 +44,30 @@ export default function Models({ notify }: { notify: (kind: "ok" | "err", messag
 
   return (
     <div className="stack">
+      <div className="catalog-banner">
+        <div className="catalog-orbit" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </div>
+        <div className="catalog-copy">
+          <span className="catalog-kicker">UPSTREAM CATALOG</span>
+          <h2>为你的工作流选择合适的模型</h2>
+          <p>支持工具、推理与视觉能力的模型会标注在卡片上，点击右上角可直接复制模型 ID。</p>
+        </div>
+        <div className="catalog-count">
+          <strong>{loading ? "—" : models.length}</strong>
+          <span>个模型可用</span>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-head">
           <div>
             <h2>上游模型</h2>
             <p className="muted">来自 WorkBuddy 的模型目录，调用时直接把 id 填到 model 字段。</p>
           </div>
-          <div className="row-actions">
+          <div className="catalog-tools">
             <div className="search">
               <Icon name="search" size={16} />
               <input value={q} placeholder="搜索模型" onChange={(e) => setQ(e.target.value)} />

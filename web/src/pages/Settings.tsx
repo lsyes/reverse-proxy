@@ -23,8 +23,10 @@ const STRATEGIES = [
 
 export default function SettingsPage({
   notify,
+  onSaved,
 }: {
   notify: (kind: "ok" | "err", message: string) => void;
+  onSaved?: (settings: Settings) => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [info, setInfo] = useState<Info | null>(null);
@@ -53,6 +55,7 @@ export default function SettingsPage({
     try {
       const r = await put<{ settings: Settings }>("/admin/api/settings", settings);
       setSettings(r.settings);
+      onSaved?.(r.settings);
       notify("ok", "设置已保存");
     } catch (e: any) {
       notify("err", e?.message || "保存失败");
@@ -71,6 +74,20 @@ export default function SettingsPage({
   return (
     <div className="stack">
       {error && <ErrorBox message={error} />}
+      <div className="settings-intro">
+        <div className="settings-intro-icon">
+          <Icon name="settings" size={22} />
+        </div>
+        <div>
+          <h2>调度与安全策略</h2>
+          <p>修改后立即应用到新请求，并持久化到本地状态文件。</p>
+        </div>
+        <span className="settings-saved">
+          <span className="dot dot-green" />
+          本地持久化
+        </span>
+      </div>
+
       <div className="card">
         <div className="card-head">
           <div>

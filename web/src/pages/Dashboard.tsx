@@ -49,7 +49,12 @@ export default function Dashboard({
     return <div className="card error-card">{error}</div>;
   }
   if (!data) {
-    return <div className="card skeleton-card">加载中…</div>;
+    return (
+      <div className="card loading-card">
+        <span className="spinner" />
+        <span>正在读取运行数据…</span>
+      </div>
+    );
   }
 
   const t = data.totals;
@@ -87,38 +92,47 @@ export default function Dashboard({
           label="总请求"
           value={formatNumber(t.requests)}
           sub={`成功 ${formatNumber(t.successes)} · 失败 ${formatNumber(t.failures)}`}
+          icon="pulse"
         />
         <Stat
           label="成功率"
           value={`${successRate.toFixed(1)}%`}
           tone={successRate >= 99 ? "tone-green" : successRate >= 95 ? "tone-amber" : "tone-red"}
           sub="按请求数统计"
+          icon="shield"
         />
         <Stat
           label="Token 消耗"
           value={formatNumber(tokens)}
           sub={`输入 ${formatNumber(t.prompt_tokens)} · 输出 ${formatNumber(t.completion_tokens)}`}
+          icon="trend"
         />
-        <Stat label="平均延迟" value={`${avgLatency.toFixed(0)} ms`} sub="含上游排队" />
+        <Stat label="平均延迟" value={`${avgLatency.toFixed(0)} ms`} sub="含上游排队" icon="clock" />
         <Stat
           label="可用账号"
           value={`${active} / ${data.accounts.length}`}
           tone={active > 0 ? "tone-green" : "tone-red"}
           sub={`冷却或异常 ${data.accounts.length - active} 个`}
+          icon="accounts"
         />
-        <Stat label="运行时长" value={duration(data.now - data.started_at)} sub={`模型缓存 ${data.models_cached} 个`} />
+        <Stat
+          label="运行时长"
+          value={duration(data.now - data.started_at)}
+          sub={`模型缓存 ${data.models_cached} 个`}
+          icon="models"
+        />
       </div>
 
       <div className="two-col">
-        <div className="card">
+        <div className="card health-card">
           <div className="card-head">
             <div>
               <h2>账号健康度</h2>
               <p className="muted">最近一次使用与错误状态</p>
             </div>
-            <button className="ghost small" onClick={onGoAccounts}>
-              管理账号
-            </button>
+            <span className="card-counter">
+              <strong>{active}</strong> / {data.accounts.length} 可用
+            </span>
           </div>
           {data.accounts.length === 0 ? (
             <Empty title="暂无账号" hint="导入本机会话或手动添加访问令牌" />
@@ -147,17 +161,22 @@ export default function Dashboard({
               })}
             </div>
           )}
+          <button className="card-foot-link" onClick={onGoAccounts}>
+            管理全部账号
+            <Icon name="arrow" size={15} />
+          </button>
         </div>
 
-        <div className="card">
+        <div className="card recent-card">
           <div className="card-head">
             <div>
               <h2>最近请求</h2>
               <p className="muted">保留最近 100 条</p>
             </div>
-            <button className="ghost small" onClick={onGoLogs}>
-              查看全部
-            </button>
+            <span className="live-badge">
+              <span className="live-dot" />
+              实时
+            </span>
           </div>
           {data.recent.length === 0 ? (
             <Empty title="还没有请求" hint="通过 /v1/chat/completions 发起一次调用即可看到记录" />
@@ -192,6 +211,10 @@ export default function Dashboard({
               </table>
             </div>
           )}
+          <button className="card-foot-link" onClick={onGoLogs}>
+            查看完整日志
+            <Icon name="arrow" size={15} />
+          </button>
         </div>
       </div>
     </div>

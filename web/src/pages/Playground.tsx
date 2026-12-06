@@ -137,13 +137,13 @@ export default function Playground({ notify }: { notify: (kind: "ok" | "err", me
 
   return (
     <div className="stack">
-      <div className="card">
+      <div className="card playground-card">
         <div className="card-head">
           <div>
             <h2>在线调试</h2>
             <p className="muted">使用管理令牌直接调用本代理，验证账号、模型与流式输出。</p>
           </div>
-          <div className="row-actions">
+          <div className="playground-controls">
             <label className="inline-field">
               <span>模型</span>
               <select value={model} onChange={(e) => setModel(e.target.value)}>
@@ -175,7 +175,15 @@ export default function Playground({ notify }: { notify: (kind: "ok" | "err", me
               <div className="chat-empty-mark">
                 <Icon name="play" size={24} />
               </div>
-              <div>输入一条消息开始调试</div>
+              <div className="chat-empty-title">测试你的模型与账号池</div>
+              <div className="chat-empty-copy">发送一条消息，验证上游连通、流式输出与 Token 统计。</div>
+              <div className="chat-suggestions">
+                {["用一句话介绍你自己", "写一个 Rust Hello World", "解释 SSE 流式输出"].map((text) => (
+                  <button key={text} className="chat-suggestion" onClick={() => setPrompt(text)}>
+                    {text}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
             turns.map((t, i) => (

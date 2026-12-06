@@ -54,6 +54,42 @@ export default function Keys({ notify }: { notify: (kind: "ok" | "err", message:
 
   return (
     <div className="stack">
+      <div className="page-summary key-summary">
+        <div className="summary-item">
+          <span className="summary-icon">
+            <Icon name="keys" size={18} />
+          </span>
+          <span>
+            <small>密钥总数</small>
+            <strong>{keys.length}</strong>
+          </span>
+        </div>
+        <div className="summary-item">
+          <span className="summary-icon is-green">
+            <Icon name="shield" size={18} />
+          </span>
+          <span>
+            <small>启用中</small>
+            <strong>{keys.filter((k) => k.enabled).length}</strong>
+          </span>
+        </div>
+        <div className="summary-item">
+          <span className="summary-icon is-blue">
+            <Icon name="pulse" size={18} />
+          </span>
+          <span>
+            <small>累计调用</small>
+            <strong>{keys.reduce((sum, k) => sum + k.request_count, 0)}</strong>
+          </span>
+        </div>
+        <div className="summary-actions">
+          <button className="primary" onClick={() => setShowAdd(true)}>
+            <Icon name="plus" size={16} />
+            新建密钥
+          </button>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-head">
           <div>
@@ -63,10 +99,6 @@ export default function Keys({ notify }: { notify: (kind: "ok" | "err", message:
               <code>x-api-key</code> 访问本代理。
             </p>
           </div>
-          <button className="primary" onClick={() => setShowAdd(true)}>
-            <Icon name="plus" size={16} />
-            新建密钥
-          </button>
         </div>
         {error && <ErrorBox message={error} />}
         {loading ? (
