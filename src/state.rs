@@ -1,5 +1,8 @@
 use crate::config::{expand_tilde, Config};
 use crate::conversation::ConversationIds;
+use crate::credits::{
+    build_usage, parse_enterprise_usage, parse_summary, CreditResource, CreditsUsage,
+};
 use crate::error::ApiError;
 pub use crate::store::now_ms;
 use crate::store::{
@@ -7,7 +10,8 @@ use crate::store::{
     Settings, Store,
 };
 use crate::upstream::{
-    is_retryable, parse_upstream_error, CheckinError, CheckinOutcome, UpstreamClient,
+    is_retryable, parse_upstream_error, CheckinError, CheckinOutcome, PackageKind, PageReq,
+    UpstreamClient,
 };
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
@@ -80,6 +84,9 @@ impl AppState {
         }
         if let Some(v) = config.checkin.endpoint.clone() {
             store.settings.checkin_endpoint = Some(v).filter(|s| !s.trim().is_empty());
+        }
+        if let Some(v) = config.credits.interval_secs {
+            store.settings.credits_refresh_interval_secs = v;
         }
         store.ensure_default_key();
         store.save(&data_dir)?;
@@ -178,6 +185,8 @@ impl AppState {
         uid: Option<String>,
         endpoint: Option<String>,
         weight: Option<u32>,
+        enterprise_id: Option<String>,
+        is_oversea: Option<bool>,
     ) -> Account {
         let mut acc = Account::new(name, access_token);
         if let Some(uid) = uid.filter(|v| !v.trim().is_empty()) {
@@ -191,6 +200,12 @@ impl AppState {
         }
         if let Some(w) = weight {
             acc.weight = w.max(1);
+        }
+        if let Some(eid) = enterprise_id.filter(|v| !v.trim().is_empty()) {
+            acc.enterprise_id = Some(eid);
+        }
+        if let Some(v) = is_oversea {
+            acc.is_oversea = v;
         }
         // Re-adding the same WorkBuddy account (same uid) should refresh its
         // credentials instead of creating a second, competing account entry.
@@ -217,6 +232,12 @@ impl AppState {
             }
             if weight.is_some() {
                 existing.weight = acc.weight;
+            }
+            if acc.enterprise_id.is_some() {
+                existing.enterprise_id = acc.enterprise_id.clone();
+            }
+            if is_oversea.is_some() {
+                existing.is_oversea = acc.is_oversea;
             }
             existing.invalid = false;
             existing.cooldown_until = None;
@@ -254,6 +275,8 @@ impl AppState {
         endpoint: Option<Option<String>>,
         access_token: Option<String>,
         refresh_token: Option<String>,
+        enterprise_id: Option<String>,
+        is_oversea: Option<bool>,
     ) -> Option<Account> {
         let mut store = self.store.write().await;
         let acc = store
@@ -300,6 +323,17 @@ impl AppState {
             if !token.is_empty() {
                 acc.refresh_token = Some(token);
             }
+        }
+        if let Some(eid) = enterprise_id {
+            let trimmed = eid.trim();
+            acc.enterprise_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(v) = is_oversea {
+            acc.is_oversea = v;
         }
         let out = acc.clone();
         drop(store);
@@ -1157,6 +1191,320 @@ impl AppState {
         Ok(json!({"status": "error", "outcome": "error", "error": message}))
     }
 
+    // --------------------------------------------------------------- #2 credits
+
+    async fn retry_source<T, F, Fut>(&self, mut f: F) -> Result<T, CheckinError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, CheckinError>>,
+    {
+        let mut attempt = 1;
+        loop {
+            match f().await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let retryable = match &e {
+                        CheckinError::Unauthorized => false,
+                        CheckinError::Http(status, _) => {
+                            *status == 0
+                                || *status == 408
+                                || *status == 429
+                                || (500..600).contains(status)
+                        }
+                        CheckinError::Business(_, _) | CheckinError::Decode(_) => false,
+                    };
+                    if !retryable || attempt >= 3 {
+                        return Err(e);
+                    }
+                    let base = (1000u64 << (attempt - 1)).min(8000);
+                    let jitter = (rand::random_range(0..=60) as i64) - 30;
+                    let wait = ((base as i64) * (100 + jitter) / 100).max(200) as u64;
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    async fn refresh_personal_credits(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        is_oversea: bool,
+        force: bool,
+    ) -> Result<CreditsUsage, CheckinError> {
+        let lang = if is_oversea { Some("en") } else { Some("zh") };
+        // 1. summary (authoritative totals)
+        let summary_resp = self
+            .retry_source(|| self.http.resource_summary(endpoint, token, uid, lang))
+            .await?;
+        let summary = parse_summary(&summary_resp).map_err(CheckinError::Decode)?;
+
+        let now = crate::store::now_ms();
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let slice_start = format!("{day} 00:00:00");
+        let slice_end = format!("{day} 23:59:59");
+
+        // Pure-free domestic users have no paid packages to list; skipping the
+        // paid page is not an error.
+        let pure_free = summary.subscription_package_code.is_none()
+            && !summary.is_paid_user
+            && !has_paid_package_in_summary(&summary_resp);
+        let fetch_paid = !(pure_free && !is_oversea && !force);
+
+        let mut resources: Vec<CreditResource> = Vec::new();
+        let mut seen = HashSet::new();
+        if fetch_paid {
+            let paid = self
+                .collect_packages(
+                    endpoint,
+                    token,
+                    uid,
+                    lang,
+                    PackageKind::Paid,
+                    &slice_start,
+                    &slice_end,
+                )
+                .await?;
+            for r in paid {
+                if seen.insert(r.id.clone()) {
+                    resources.push(r);
+                }
+            }
+        }
+        let free = self
+            .collect_packages(
+                endpoint,
+                token,
+                uid,
+                lang,
+                PackageKind::Free,
+                &slice_start,
+                &slice_end,
+            )
+            .await?;
+        for r in free {
+            if seen.insert(r.id.clone()) {
+                resources.push(r);
+            }
+        }
+        let _ = now;
+        Ok(build_usage(Some(&summary), &resources, is_oversea, now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_packages(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        lang: Option<&str>,
+        kind: PackageKind,
+        slice_start: &str,
+        slice_end: &str,
+    ) -> Result<Vec<CreditResource>, CheckinError> {
+        let mut out: Vec<CreditResource> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut reported_total = 0u64;
+        for page_number in 1..=10u32 {
+            let mut page = PageReq {
+                page_number,
+                page_size: 200,
+                slice_start: None,
+                slice_end: None,
+            };
+            if kind == PackageKind::Free {
+                page.slice_start = Some(slice_start.to_string());
+                page.slice_end = Some(slice_end.to_string());
+            }
+            let (raw, total) = self
+                .retry_source(|| {
+                    self.http
+                        .resource_packages_page(endpoint, token, uid, lang, kind, &page)
+                })
+                .await?;
+            reported_total = if total > 0 { total } else { reported_total };
+            let page_len = raw.len();
+            for item in raw {
+                if let Some(r) = crate::credits::parse_resource(&item) {
+                    if seen.insert(r.id.clone()) {
+                        out.push(r);
+                    }
+                }
+            }
+            if page_len < 200 || out.len() as u64 >= reported_total {
+                break;
+            }
+        }
+        if reported_total > out.len() as u64 {
+            tracing::warn!(
+                kind = ?kind,
+                fetched = out.len(),
+                total = reported_total,
+                "resource pagination truncated; credit totals may be understated"
+            );
+        }
+        Ok(out)
+    }
+
+    /// Refresh one account's credit snapshot. Read-only upstream calls.
+    pub async fn refresh_credits(&self, id: &str, force: bool) -> Result<Account, ApiError> {
+        let acc = self.account(id).await.ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "account not found")
+        })?;
+        if !acc.enabled || acc.invalid {
+            return Err(ApiError::bad_request("account is disabled or invalid"));
+        }
+        let endpoint = acc
+            .effective_endpoint(&self.config.upstream.endpoint)
+            .to_string();
+
+        let u = match self
+            .fetch_credits_with_refresh(&acc, &endpoint, force)
+            .await
+        {
+            Ok(u) => u,
+            Err(e) => {
+                let message = crate::upstream::truncate(&e.to_string(), 300);
+                self.update_account_fields(&acc.id, |a| {
+                    a.credits_error = Some(message.clone());
+                })
+                .await;
+                if matches!(e, CheckinError::Unauthorized) {
+                    return Err(ApiError::upstream(
+                        StatusCode::UNAUTHORIZED,
+                        format!("credit refresh unauthorized: {message}"),
+                        None,
+                    ));
+                }
+                return Err(ApiError::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    format!("credit refresh failed: {message}"),
+                    None,
+                ));
+            }
+        };
+
+        let now = now_ms();
+        let snapshot = u.clone();
+        let updated = self
+            .update_account_fields(&acc.id, move |a| {
+                a.credits_left = Some(snapshot.usage_left.clone());
+                a.credits_total = Some(snapshot.usage_total.clone());
+                a.credits_used = Some(snapshot.usage_used.clone());
+                a.credits_edition = snapshot.edition_type.clone();
+                a.credits_expire_at = snapshot.expire_at;
+                a.credits_refresh_at = if snapshot.refresh_at.is_some() {
+                    snapshot.refresh_at
+                } else {
+                    a.credits_refresh_at
+                };
+                a.credits_unlimited = snapshot.is_unlimited;
+                a.credits_resources = Some(snapshot.resources.clone());
+                a.credits_checked_at = Some(now);
+                a.credits_error = None;
+            })
+            .await;
+        tracing::info!(
+            account = %acc.name,
+            left = %u.usage_left,
+            total = %u.usage_total,
+            "credits refreshed"
+        );
+        updated
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "account disappeared"))
+    }
+
+    async fn fetch_credits_with_refresh(
+        &self,
+        acc: &Account,
+        endpoint: &str,
+        force: bool,
+    ) -> Result<CreditsUsage, CheckinError> {
+        match self.fetch_credits_once(acc, endpoint, force).await {
+            Ok(u) => Ok(u),
+            Err(CheckinError::Unauthorized) => {
+                let fresh = self
+                    .refresh_account(&acc.id, true)
+                    .await
+                    .map_err(|e| CheckinError::Http(e.status.as_u16(), e.message))?;
+                let ep = fresh
+                    .effective_endpoint(&self.config.upstream.endpoint)
+                    .to_string();
+                self.fetch_credits_once(&fresh, &ep, force).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn fetch_credits_once(
+        &self,
+        acc: &Account,
+        endpoint: &str,
+        force: bool,
+    ) -> Result<CreditsUsage, CheckinError> {
+        if let Some(eid) = acc
+            .enterprise_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let resp = self
+                .retry_source(|| {
+                    self.http
+                        .enterprise_usage(endpoint, &acc.access_token, &acc.uid, Some(eid))
+                })
+                .await?;
+            let (left, total, unlimited, refresh) = parse_enterprise_usage(&resp)
+                .ok_or_else(|| CheckinError::Decode("enterprise usage missing limitNum".into()))?;
+            return Ok(CreditsUsage {
+                usage_left: left,
+                usage_total: total,
+                usage_used: "0".into(),
+                edition_type: None,
+                subscription_package_name: None,
+                expire_at: None,
+                refresh_at: refresh,
+                renew_flag: false,
+                package_code: None,
+                is_unlimited: unlimited,
+                resources: Vec::new(),
+            });
+        }
+        self.refresh_personal_credits(endpoint, &acc.access_token, &acc.uid, acc.is_oversea, force)
+            .await
+    }
+
+    /// Credits due for the background scheduler.
+    pub fn credits_due(acc: &Account, settings: &Settings, now: i64) -> bool {
+        let interval = settings.credits_refresh_interval_secs;
+        if interval == 0 || !acc.enabled || acc.invalid || acc.cooldown_until.unwrap_or(0) > now {
+            return false;
+        }
+        match acc.credits_checked_at {
+            None => true,
+            Some(at) => now.saturating_sub(at) >= interval.saturating_mul(1000) as i64,
+        }
+    }
+
+    /// Background entry point: refresh every due account, serially with a gap.
+    pub async fn refresh_due_credits(&self) {
+        let settings = self.settings().await;
+        if settings.credits_refresh_interval_secs == 0 {
+            return;
+        }
+        let now = now_ms();
+        for acc in self.accounts().await {
+            if !Self::credits_due(&acc, &settings, now) {
+                continue;
+            }
+            if let Err(e) = self.refresh_credits(&acc.id, false).await {
+                tracing::warn!(account = %acc.name, "credit refresh failed: {}", e.message);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
     /// Background entry point for check-ins.
     pub async fn checkin_due_accounts(&self) {
         let settings = self.settings().await;
@@ -1173,6 +1521,20 @@ impl AppState {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
+}
+
+fn has_paid_package_in_summary(summary_resp: &Value) -> bool {
+    summary_resp
+        .get("data")
+        .and_then(|d| d.get("Packages"))
+        .and_then(Value::as_array)
+        .is_some_and(|packages| {
+            packages.iter().any(|p| {
+                p.get("PackageCode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|code| crate::credits::PAID_PACKAGE_CODES.contains(&code))
+            })
+        })
 }
 
 pub struct LocalAuth {
@@ -1449,6 +1811,10 @@ mod feature_tests {
     use super::*;
     use crate::store::Settings;
 
+    fn credits_due(acc: &Account, settings: &Settings, now: i64) -> bool {
+        AppState::credits_due(acc, settings, now)
+    }
+
     fn account(id: &str) -> Account {
         let mut a = Account::new("acc".into(), "tok".into());
         a.id = id.into();
@@ -1492,10 +1858,27 @@ mod feature_tests {
     }
 
     #[test]
+    fn credits_due_honors_interval_zero_and_snapshot() {
+        let now = 1_000_000_000i64;
+        let mut s = Settings::default();
+        let acc = account("a");
+        assert!(credits_due(&acc, &s, now));
+        let mut recent = acc.clone();
+        recent.credits_checked_at = Some(now - 1000);
+        assert!(!credits_due(&recent, &s, now));
+        recent.credits_checked_at = Some(now - 1_900_000);
+        assert!(credits_due(&recent, &s, now));
+        s.credits_refresh_interval_secs = 0;
+        assert!(!credits_due(&acc, &s, now));
+    }
+
+    #[test]
     fn old_account_json_loads_without_new_fields() {
         let raw = r#"{"id":"a","name":"n","uid":"u","access_token":"t","expires_at":null,"refresh_expires_at":null,"endpoint":null,"enabled":true,"invalid":false,"cooldown_until":null,"last_error":null,"last_used_at":null,"last_refresh_at":null,"weight":1,"created_at":1,"stats":{"requests":0,"successes":0,"failures":0,"prompt_tokens":0,"completion_tokens":0,"total_latency_ms":0}}"#;
         let acc: Account = serde_json::from_str(raw).expect("old account");
         assert!(acc.checkin_last_at.is_none());
+        assert!(acc.credits_left.is_none());
+        assert!(!acc.credits_unlimited);
     }
 
     #[test]
@@ -1504,5 +1887,6 @@ mod feature_tests {
         let s: Settings = serde_json::from_str(raw).expect("old settings");
         assert!(!s.checkin_enabled);
         assert_eq!(s.checkin_interval_secs, 1800);
+        assert_eq!(s.credits_refresh_interval_secs, 1800);
     }
 }

@@ -1,3 +1,4 @@
+use crate::credits::{build_credit_groups, format_credit, resolve_group_expiry_level, CreditGroup};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{local_date, now_ms, SharedState};
 use crate::store::{Account, Settings};
@@ -35,7 +36,49 @@ fn account_dto(a: &Account, now: i64) -> Value {
         "checkin_last_streak": a.checkin_last_streak,
         "checkin_last_error": a.checkin_last_error,
         "checkin_skip_reason": a.checkin_skip_reason,
+        // #2 read-only credit balance snapshot
+        "enterprise_id": a.enterprise_id,
+        "is_oversea": a.is_oversea,
+        "credits_left": a.credits_left,
+        "credits_total": a.credits_total,
+        "credits_used": a.credits_used,
+        "credits_edition": a.credits_edition,
+        "credits_expire_at": a.credits_expire_at,
+        "credits_refresh_at": a.credits_refresh_at,
+        "credits_unlimited": a.credits_unlimited,
+        "credits_checked_at": a.credits_checked_at,
+        "credits_error": a.credits_error,
+        "credits_stale": a.credits_error.is_some(),
+        "credits_groups": credit_groups_dto(a, now),
     })
+}
+
+fn credit_groups_dto(a: &Account, now: i64) -> Vec<Value> {
+    let Some(resources) = a.credits_resources.as_ref() else {
+        return Vec::new();
+    };
+    build_credit_groups(resources, a.is_oversea, now)
+        .into_iter()
+        .map(|g| group_dto(&g, now))
+        .collect()
+}
+
+fn group_dto(g: &CreditGroup, now: i64) -> Value {
+    json!({
+        "kind": g.kind,
+        "total": format_credit(g.total),
+        "used": format_credit(g.used),
+        "left": format_credit(g.left),
+        "nearest_expire_at": g.nearest_expire_at,
+        "nearest_usable_expire_at": g.nearest_usable_expire_at,
+        "refresh_at": g.refresh_at,
+        "is_trial_plan_base": g.is_trial_plan_base,
+        "expiry_level": resolve_group_expiry_level(g, now),
+    })
+}
+
+fn num_or_zero(s: Option<&str>) -> f64 {
+    s.and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0)
 }
 
 pub async fn overview(State(state): State<SharedState>) -> Response {
@@ -66,6 +109,10 @@ pub struct AddAccount {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub weight: Option<u32>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub is_oversea: Option<bool>,
 }
 
 pub async fn add_account(
@@ -92,6 +139,8 @@ pub async fn add_account(
             req.uid,
             req.endpoint,
             req.weight,
+            req.enterprise_id,
+            req.is_oversea,
         )
         .await;
     Json(json!({"account": account_dto(&acc, now_ms())})).into_response()
@@ -111,6 +160,10 @@ pub struct PatchAccount {
     pub access_token: Option<String>,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub is_oversea: Option<bool>,
 }
 
 pub async fn patch_account(
@@ -128,6 +181,8 @@ pub async fn patch_account(
             endpoint,
             req.access_token,
             req.refresh_token,
+            req.enterprise_id,
+            req.is_oversea,
         )
         .await
     {
@@ -258,6 +313,7 @@ pub async fn put_settings(
         .checkin_endpoint
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    s.credits_refresh_interval_secs = s.credits_refresh_interval_secs.min(86_400);
     state.update_settings(s.clone()).await;
     Ok(Json(json!({"settings": s})).into_response())
 }
@@ -315,6 +371,74 @@ pub async fn get_checkin(State(state): State<SharedState>) -> Response {
 pub async fn account_checkin(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
     match state.checkin_account(&id, true).await {
         Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------- #2 credits
+
+pub async fn get_credits(State(state): State<SharedState>) -> Response {
+    let now = now_ms();
+    let accounts = state.accounts().await;
+    let mut list = Vec::new();
+    let mut expiring: Vec<Value> = Vec::new();
+    let mut unlimited_count = 0i64;
+    let mut total_left = 0.0f64;
+    for a in &accounts {
+        let groups = credit_groups_dto(a, now);
+        if a.credits_unlimited {
+            unlimited_count += 1;
+        } else {
+            total_left += num_or_zero(a.credits_left.as_deref());
+        }
+        for g in &groups {
+            if g.get("expiry_level").and_then(Value::as_str).is_some() {
+                expiring.push(json!({
+                    "account_id": a.id,
+                    "account_name": a.name,
+                    "kind": g.get("kind"),
+                    "left": g.get("left"),
+                    "expire_at": g.get("nearest_usable_expire_at").or_else(|| g.get("refresh_at")),
+                    "level": g.get("expiry_level"),
+                }));
+            }
+        }
+        list.push(json!({
+            "id": a.id,
+            "name": a.name,
+            "status": a.public_status(now),
+            "left": a.credits_left,
+            "total": a.credits_total,
+            "used": a.credits_used,
+            "edition": a.credits_edition,
+            "unlimited": a.credits_unlimited,
+            "refresh_at": a.credits_refresh_at,
+            "expire_at": a.credits_expire_at,
+            "checked_at": a.credits_checked_at,
+            "error": a.credits_error,
+            "stale": a.credits_error.is_some(),
+            "groups": groups,
+        }));
+    }
+    Json(json!({
+        "accounts": list,
+        "expiring_72h": expiring,
+        "unlimited_count": unlimited_count,
+        "total_left": format_credit(total_left),
+    }))
+    .into_response()
+}
+
+pub async fn account_credits_refresh(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.refresh_credits(&id, true).await {
+        Ok(acc) => Json(json!({
+            "status": "ok",
+            "account": account_dto(&acc, now_ms()),
+        }))
+        .into_response(),
         Err(e) => e.into_response(),
     }
 }

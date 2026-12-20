@@ -49,3 +49,6 @@ interval_secs = 1800
 # 留空则用账号自身 endpoint（与令牌刷新一致）
 # endpoint = "https://www.workbuddy.cn"
 
+[credits]
+# 积分自动刷新间隔（秒），0 = 仅手动刷新。只读接口，建议 1800~3600。
+# interval_secs = 1800

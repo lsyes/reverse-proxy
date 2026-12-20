@@ -27,6 +27,8 @@ export interface Account {
   last_refresh_at: number | null;
   last_error: string | null;
   stats: AccountStats;
+  enterprise_id?: string | null;
+  is_oversea?: boolean;
   checkin_last_at?: number | null;
   checkin_last_date?: string | null;
   checkin_checked_in?: boolean | null;
@@ -34,6 +36,29 @@ export interface Account {
   checkin_last_streak?: number | null;
   checkin_last_error?: string | null;
   checkin_skip_reason?: string | null;
+  credits_left?: string | null;
+  credits_total?: string | null;
+  credits_used?: string | null;
+  credits_edition?: string | null;
+  credits_expire_at?: number | null;
+  credits_refresh_at?: number | null;
+  credits_unlimited?: boolean;
+  credits_checked_at?: number | null;
+  credits_error?: string | null;
+  credits_stale?: boolean;
+  credits_groups?: CreditGroup[];
+}
+
+export interface CreditGroup {
+  kind: "planBase" | "planBonus" | "addon" | "benefit";
+  total: string;
+  used: string;
+  left: string;
+  nearest_expire_at: number | null;
+  nearest_usable_expire_at: number | null;
+  refresh_at: number | null;
+  is_trial_plan_base: boolean;
+  expiry_level: "critical" | "warning" | null;
 }
 
 export interface CheckinSummary {
@@ -56,6 +81,32 @@ export interface CheckinSummary {
   claimed_today: number;
   eligible_total: number;
   total: number;
+}
+
+export interface CreditsSummary {
+  accounts: Array<{
+    id: string;
+    name: string;
+    left: string | null;
+    total: string | null;
+    used: string | null;
+    edition: string | null;
+    unlimited: boolean;
+    checked_at: number | null;
+    error: string | null;
+    stale: boolean;
+    groups: CreditGroup[];
+  }>;
+  expiring_72h: Array<{
+    account_id: string;
+    account_name: string;
+    kind: string;
+    left: string;
+    expire_at: number | null;
+    level: string;
+  }>;
+  unlimited_count: number;
+  total_left: string;
 }
 
 export interface RequestRecord {
@@ -99,6 +150,7 @@ export interface Settings {
   checkin_enabled?: boolean;
   checkin_interval_secs?: number;
   checkin_endpoint?: string | null;
+  credits_refresh_interval_secs?: number;
 }
 
 export interface Overview {

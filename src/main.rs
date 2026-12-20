@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod conversation;
+mod credits;
 mod error;
 mod inband;
 mod sanitize;
@@ -119,6 +120,18 @@ fn spawn_background(state: Arc<AppState>) {
             loop {
                 tick.tick().await;
                 state.checkin_due_accounts().await;
+            }
+        });
+    }
+
+    // #2 read-only credit balance refresh (interval 0 disables background work).
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                state.refresh_due_credits().await;
             }
         });
     }

@@ -83,8 +83,9 @@ responses_stream() {
 if [[ "${WB_SMOKE_CHECKIN:-0}" == "1" ]]; then
   if curl -fsS -H "Authorization: Bearer $ADMIN" "$BASE/admin/api/accounts" | grep -q '"id"'; then
     check "checkin status endpoint" curl -fsS -H "Authorization: Bearer $ADMIN" "$BASE/admin/api/checkin"
+    check "credits summary endpoint" curl -fsS -H "Authorization: Bearer $ADMIN" "$BASE/admin/api/credits"
   else
-    echo "  SKIP  check-in: no accounts (WB_SMOKE_CHECKIN=1)"
+    echo "  SKIP  check-in/credits: no accounts (WB_SMOKE_CHECKIN=1)"
   fi
 fi
 

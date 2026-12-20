@@ -211,6 +211,8 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `POST` | `/admin/api/accounts/{id}/test` | 连通性测试 |
 | `GET` | `/admin/api/checkin` | 每日签到汇总（默认关闭，需在设置开启） |
 | `POST` | `/admin/api/accounts/{id}/checkin` | 手动触发单个账号签到 |
+| `GET` | `/admin/api/credits` | 账号池积分余额汇总与 72h 内到期列表 |
+| `POST` | `/admin/api/accounts/{id}/credits/refresh` | 强制刷新单账号积分快照 |
 | `POST` | `/admin/api/accounts/import-local` | 导入本机登录态 |
 | `GET` | `/admin/api/models?refresh=1` | 模型目录（可强制刷新） |
 | `GET/POST` | `/admin/api/keys` | 列出 / 创建客户端密钥 |
@@ -219,9 +221,11 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `GET` | `/admin/api/logs` | 最近 100 条请求与总计 |
 | `GET` | `/admin/api/info` | 版本、监听地址、上游地址 |
 
-## 每日签到（默认关闭）
+## 每日签到与积分可见性（默认关闭/只读）
 
-`Settings.checkin_enabled` 默认 `false`，开启后后台每 10 分钟巡检一次，对可用账号查询 `checkin-activity-status`，未签到才调用 `daily-checkin`。同一账号每天最多一次真实领取（`1001` 也按已签处理），单账号最少间隔 `checkin_interval_secs`（默认 1800）。`1002` 记 `not_eligible`、`1003` 记 `ended` 并停止后台重试；401 先刷新令牌再重试一次。可在账号页手动「签到」排障。配置示例见 `config.example.toml` 的 `[checkin]`。
+- **每日签到**：`Settings.checkin_enabled` 默认 `false`，开启后后台每 10 分钟巡检一次，对可用账号查询 `checkin-activity-status`，未签到才调用 `daily-checkin`。同一账号每天最多一次真实领取（`1001` 也按已签处理），单账号最少间隔 `checkin_interval_secs`（默认 1800）。`1002` 记 `not_eligible`、`1003` 记 `ended` 并停止后台重试；401 先刷新令牌再重试一次。可在账号页手动「签到」排障。
+- **积分余额**：只读调用 `get-user-resource-summary` 与 paid/free packages 分页，按客户端口径分为套餐基础/套餐赠送/购买积分/平台奖励四组；任一来源失败保留上次快照并标 `stale`，不覆盖上一次成功数据。后台默认每 1800 秒刷新一次，设为 0 可完全关闭自动刷新。企业账号走 `get-enterprise-user-usage`（`limitNum=-1` 显示「不限量」）。
+- 配置示例见 `config.example.toml` 的 `[checkin]` 与 `[credits]`。
 
 ## 数据与安全
 

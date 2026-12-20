@@ -9,6 +9,7 @@ pub struct Config {
     pub upstream: UpstreamConfig,
     pub rotation: RotationConfig,
     pub checkin: CheckinConfig,
+    pub credits: CreditsConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -17,6 +18,12 @@ pub struct CheckinConfig {
     pub enabled: Option<bool>,
     pub interval_secs: Option<u64>,
     pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CreditsConfig {
+    pub interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

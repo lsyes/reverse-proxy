@@ -44,6 +44,10 @@ pub struct Account {
     pub name: String,
     #[serde(default)]
     pub uid: String,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub is_oversea: bool,
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
@@ -86,6 +90,27 @@ pub struct Account {
     pub checkin_last_error: Option<String>,
     #[serde(default)]
     pub checkin_skip_reason: Option<String>,
+    // --- #2 credit balance snapshot ---
+    #[serde(default)]
+    pub credits_left: Option<String>,
+    #[serde(default)]
+    pub credits_total: Option<String>,
+    #[serde(default)]
+    pub credits_used: Option<String>,
+    #[serde(default)]
+    pub credits_edition: Option<String>,
+    #[serde(default)]
+    pub credits_expire_at: Option<i64>,
+    #[serde(default)]
+    pub credits_refresh_at: Option<i64>,
+    #[serde(default)]
+    pub credits_unlimited: bool,
+    #[serde(default)]
+    pub credits_resources: Option<Vec<crate::credits::CreditResource>>,
+    #[serde(default)]
+    pub credits_checked_at: Option<i64>,
+    #[serde(default)]
+    pub credits_error: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -105,6 +130,8 @@ impl Account {
                 .as_ref()
                 .and_then(|c| c.sub.clone())
                 .unwrap_or_default(),
+            enterprise_id: None,
+            is_oversea: false,
             access_token,
             refresh_token: None,
             expires_at: claims.as_ref().and_then(|c| c.exp).map(normalize_epoch_ms),
@@ -126,6 +153,16 @@ impl Account {
             checkin_last_streak: None,
             checkin_last_error: None,
             checkin_skip_reason: None,
+            credits_left: None,
+            credits_total: None,
+            credits_used: None,
+            credits_edition: None,
+            credits_expire_at: None,
+            credits_refresh_at: None,
+            credits_unlimited: false,
+            credits_resources: None,
+            credits_checked_at: None,
+            credits_error: None,
         }
     }
 
@@ -187,9 +224,14 @@ pub struct Settings {
     pub checkin_interval_secs: u64,
     #[serde(default)]
     pub checkin_endpoint: Option<String>,
+    #[serde(default = "default_credits_interval")]
+    pub credits_refresh_interval_secs: u64,
 }
 
 fn default_checkin_interval() -> u64 {
+    1800
+}
+fn default_credits_interval() -> u64 {
     1800
 }
 
@@ -209,6 +251,7 @@ impl Default for Settings {
             checkin_enabled: false,
             checkin_interval_secs: 1800,
             checkin_endpoint: None,
+            credits_refresh_interval_secs: 1800,
         }
     }
 }

@@ -324,6 +324,22 @@ pub fn parse_checkin_claim(status: u16, body: &str) -> Result<CheckinOutcome, Ch
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageKind {
+    Paid,
+    Free,
+}
+
+/// Request shape for one resource packages page.
+#[derive(Debug, Clone, Default)]
+pub struct PageReq {
+    pub page_number: u32,
+    pub page_size: u32,
+    /// Local-date slice window for free packages (`YYYY-MM-DD HH:MM:SS`).
+    pub slice_start: Option<String>,
+    pub slice_end: Option<String>,
+}
+
 impl UpstreamClient {
     /// Build the shared billing/check-in request headers.
     fn billing_headers(
@@ -345,6 +361,32 @@ impl UpstreamClient {
             req = req.header("Accept-Language", lang);
         }
         req
+    }
+
+    pub async fn billing_post(
+        &self,
+        url: &str,
+        token: &str,
+        uid: &str,
+        lang: Option<&str>,
+        body: &Value,
+    ) -> Result<Value, CheckinError> {
+        let req = self.billing_headers(self.http.post(url), token, uid, lang);
+        let resp = req
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| CheckinError::Http(0, format!("{e:#}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if status == 401 {
+            return Err(CheckinError::Unauthorized);
+        }
+        if !(200..300).contains(&status) {
+            return Err(CheckinError::Http(status, truncate(&text, 500)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| CheckinError::Decode(format!("not json: {}", truncate(&text, 200))))
     }
 
     pub async fn checkin_status(
@@ -384,6 +426,99 @@ impl UpstreamClient {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         parse_checkin_claim(status, &text)
+    }
+
+    pub async fn resource_summary(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        lang: Option<&str>,
+    ) -> Result<Value, CheckinError> {
+        let url = format!(
+            "{}/billing/meter/get-user-resource-summary",
+            Self::base(endpoint)
+        );
+        self.billing_post(&url, token, uid, lang, &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn resource_packages_page(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        lang: Option<&str>,
+        kind: PackageKind,
+        page: &PageReq,
+    ) -> Result<(Vec<Value>, u64), CheckinError> {
+        let path = match kind {
+            PackageKind::Paid => "get-user-resource-paid-packages",
+            PackageKind::Free => "get-user-resource-free-packages",
+        };
+        let url = format!("{}/billing/meter/{path}", Self::base(endpoint));
+        let codes: &[&str] = match kind {
+            PackageKind::Paid => crate::credits::PAID_PACKAGE_CODES,
+            PackageKind::Free => crate::credits::FREE_PACKAGE_CODES,
+        };
+        let mut body = serde_json::json!({
+            "PageNumber": page.page_number.max(1),
+            "PageSize": if page.page_size == 0 { 200 } else { page.page_size },
+            "PackageCodes": codes,
+            "Status": [0, 3],
+        });
+        if kind == PackageKind::Paid {
+            body["NeedRenewInfo"] = Value::Bool(true);
+        } else if let (Some(start), Some(end)) = (&page.slice_start, &page.slice_end) {
+            body["SlicePeriodStartTime"] = Value::String(start.clone());
+            body["SlicePeriodEndTime"] = Value::String(end.clone());
+        }
+        let resp = self.billing_post(&url, token, uid, lang, &body).await?;
+        let data = resp
+            .get("data")
+            .filter(|d| d.is_object())
+            .ok_or_else(|| CheckinError::Decode("resource packages missing data".into()))?;
+        let accounts = data
+            .get("Accounts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total = data.get("TotalCount").map(value_i64).unwrap_or(0).max(0) as u64;
+        Ok((accounts, total))
+    }
+
+    pub async fn enterprise_usage(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+    ) -> Result<Value, CheckinError> {
+        let url = format!(
+            "{}/v2/billing/meter/get-enterprise-user-usage",
+            Self::base(endpoint)
+        );
+        let mut req = self.billing_headers(self.http.post(&url), token, uid, None);
+        if let Some(eid) = enterprise_id.filter(|s| !s.trim().is_empty()) {
+            req = req
+                .header("X-Enterprise-Id", eid)
+                .header("X-Tenant-Id", eid);
+        }
+        let resp = req
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| CheckinError::Http(0, format!("{e:#}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if status == 401 {
+            return Err(CheckinError::Unauthorized);
+        }
+        if !(200..300).contains(&status) {
+            return Err(CheckinError::Http(status, truncate(&text, 500)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|_| CheckinError::Decode(format!("not json: {}", truncate(&text, 200))))
     }
 }
 

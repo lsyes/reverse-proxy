@@ -3,6 +3,13 @@ import { api, del, formatNumber, formatRelative, formatTime, patch, post } from 
 import { Badge, ErrorBox, Icon, Modal, StatusBadge } from "../components";
 import type { Account } from "../types";
 
+const owedLabel = (total: string, left: string) => {
+  const t = Number(total);
+  const l = Number(left);
+  if (!Number.isFinite(t) || t <= 0) return "0%";
+  return `${Math.floor((l / t) * 100)}%`;
+};
+
 type Form = {
   name: string;
   access_token: string;
@@ -116,6 +123,9 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
   const checkin = (a: Account) =>
     action(a.id, "签到已触发", () => post(`/admin/api/accounts/${a.id}/checkin`));
 
+  const refreshCredits = (a: Account) =>
+    action(a.id, "积分已刷新", () => post(`/admin/api/accounts/${a.id}/credits/refresh`));
+
   const test = async (a: Account) => {
     setBusy(a.id);
     try {
@@ -227,7 +237,7 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                   <th>状态</th>
                   <th>令牌</th>
                   <th>有效期</th>
-                  <th>今日签到</th>
+                  <th>积分 / 签到</th>
                   <th>调用</th>
                   <th>最近使用</th>
                   <th className="right">操作</th>
@@ -263,7 +273,24 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                         </div>
                       </td>
                       <td>
-                        <div className="small">
+                        <div className="small" title={(a.credits_groups || []).map((g) => `${g.kind}: 已使用 ${g.used}/${g.total} (剩余 ${owedLabel(g.total, g.left)})`).join("\n") || "尚未刷新积分"}>
+                          {a.credits_unlimited ? (
+                            <Badge tone="blue">不限量</Badge>
+                          ) : a.credits_left ? (
+                            <span className="mono">{a.credits_left}</span>
+                          ) : (
+                            <span className="muted">--</span>
+                          )}
+                          {a.credits_stale && <Badge tone="amber">过期</Badge>}
+                          {a.credits_error && <div className="cell-error tiny">{a.credits_error}</div>}
+                        </div>
+                        <div className="tiny muted">
+                          {a.credits_checked_at ? formatRelative(a.credits_checked_at) : "未查询"}
+                          {(a.credits_groups || []).some((g) => g.expiry_level) && (
+                            <Badge tone={(a.credits_groups || []).some((g) => g.expiry_level === "critical") ? "red" : "amber"}>临期</Badge>
+                          )}
+                        </div>
+                        <div className="tiny" style={{ marginTop: 4 }}>
                           {a.checkin_checked_in ? (
                             <Badge tone="green">今日已签{a.checkin_last_streak ? ` · 连续 ${a.checkin_last_streak} 天` : ""}</Badge>
                           ) : a.checkin_skip_reason ? (
@@ -303,6 +330,13 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                             onClick={() => checkin(a)}
                           >
                             签到
+                          </button>
+                          <button
+                            className="ghost small"
+                            disabled={busy === a.id || !a.enabled || a.invalid}
+                            onClick={() => refreshCredits(a)}
+                          >
+                            刷新积分
                           </button>
                           <button className="ghost small" onClick={() => openEdit(a)}>
                             编辑

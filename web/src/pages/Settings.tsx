@@ -175,6 +175,17 @@ export default function SettingsPage({
             <small className="hint">同一账号两次签到检查的最小间隔，默认 1800（30 分钟）。</small>
           </label>
           <label className="field">
+            <span>积分自动刷新间隔（秒，0 关闭）</span>
+            <input
+              type="number"
+              min={0}
+              max={86400}
+              value={settings.credits_refresh_interval_secs ?? 1800}
+              onChange={(e) => set("credits_refresh_interval_secs", Number(e.target.value) || 0)}
+            />
+            <small className="hint">只读查询余额与到期时间，默认 1800（30 分钟），0 仅允许手动刷新。</small>
+          </label>
+          <label className="field">
             <span>本机认证文件</span>
             <input
               value={settings.local_auth_path}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, duration, formatNumber, formatRelative } from "../api";
 import { Badge, Empty, Icon, Stat, StatusBadge } from "../components";
-import type { CheckinSummary, Overview } from "../types";
+import type { CheckinSummary, CreditsSummary, Overview } from "../types";
 
 export default function Dashboard({
   notify,
@@ -16,15 +16,18 @@ export default function Dashboard({
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
   const [checkin, setCheckin] = useState<CheckinSummary | null>(null);
+  const [credits, setCredits] = useState<CreditsSummary | null>(null);
 
   const load = async () => {
     try {
-      const [d, c] = await Promise.all([
+      const [d, c, k] = await Promise.all([
         api<Overview>("/admin/api/overview"),
         api<CheckinSummary>("/admin/api/checkin").catch(() => null),
+        api<CreditsSummary>("/admin/api/credits").catch(() => null),
       ]);
       setData(d);
       setCheckin(c);
+      setCredits(k);
       setError("");
     } catch (e: any) {
       setError(e?.message || "加载失败");
@@ -132,6 +135,13 @@ export default function Dashboard({
           sub={checkin ? `累计 +${checkin.credits_today} credits` : "统计加载中"}
           tone={checkin && checkin.eligible_total > 0 && checkin.claimed_today >= checkin.eligible_total ? "tone-green" : ""}
           icon="check"
+        />
+        <Stat
+          label="账号池积分"
+          value={credits ? (Number(credits.total_left) > 0 ? formatNumber(Number(credits.total_left)) : "0") : "--"}
+          sub={credits ? `不限量 ${credits.unlimited_count} 个 · 72h 内到期 ${credits.expiring_72h.length} 条` : "统计加载中"}
+          tone={credits && credits.expiring_72h.some((e) => e.level === "critical") ? "tone-red" : credits && credits.expiring_72h.length > 0 ? "tone-amber" : ""}
+          icon="trend"
         />
       </div>
 

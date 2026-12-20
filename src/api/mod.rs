@@ -69,6 +69,11 @@ pub fn router(state: SharedState) -> Router {
             "/admin/api/accounts/{id}/checkin",
             post(admin::account_checkin),
         )
+        .route("/admin/api/credits", get(admin::get_credits))
+        .route(
+            "/admin/api/accounts/{id}/credits/refresh",
+            post(admin::account_credits_refresh),
+        )
         .route(
             "/admin/api/accounts/import-local",
             post(admin::import_local),
