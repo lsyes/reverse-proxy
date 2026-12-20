@@ -80,6 +80,14 @@ responses_stream() {
     "$BASE/v1/responses" | awk '/^event: response.completed/{found=1} END{exit !found}'
 }
 
+if [[ "${WB_SMOKE_CHECKIN:-0}" == "1" ]]; then
+  if curl -fsS -H "Authorization: Bearer $ADMIN" "$BASE/admin/api/accounts" | grep -q '"id"'; then
+    check "checkin status endpoint" curl -fsS -H "Authorization: Bearer $ADMIN" "$BASE/admin/api/checkin"
+  else
+    echo "  SKIP  check-in: no accounts (WB_SMOKE_CHECKIN=1)"
+  fi
+fi
+
 check "responses (non-stream)" responses_non_stream
 check "responses (stream)" responses_stream
 

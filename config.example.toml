@@ -40,3 +40,12 @@ ide_name = "WorkBuddy"
 # sync_local_auth = true
 # 本机 WorkBuddy 登录态文件
 # local_auth_path = "~/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info"
+
+[checkin]
+# 每日自动签到（默认关闭）。仅对账号池中 enabled 且未 invalid 的账号生效。
+enabled = false
+# 单账号两次检查的最小间隔（秒），默认 1800
+interval_secs = 1800
+# 留空则用账号自身 endpoint（与令牌刷新一致）
+# endpoint = "https://www.workbuddy.cn"
+

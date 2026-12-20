@@ -113,6 +113,9 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
   const refresh = (a: Account) =>
     action(a.id, "令牌已刷新", () => post(`/admin/api/accounts/${a.id}/refresh`));
 
+  const checkin = (a: Account) =>
+    action(a.id, "签到已触发", () => post(`/admin/api/accounts/${a.id}/checkin`));
+
   const test = async (a: Account) => {
     setBusy(a.id);
     try {
@@ -224,6 +227,7 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                   <th>状态</th>
                   <th>令牌</th>
                   <th>有效期</th>
+                  <th>今日签到</th>
                   <th>调用</th>
                   <th>最近使用</th>
                   <th className="right">操作</th>
@@ -260,6 +264,20 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                       </td>
                       <td>
                         <div className="small">
+                          {a.checkin_checked_in ? (
+                            <Badge tone="green">今日已签{a.checkin_last_streak ? ` · 连续 ${a.checkin_last_streak} 天` : ""}</Badge>
+                          ) : a.checkin_skip_reason ? (
+                            <Badge tone="neutral">跳过: {a.checkin_skip_reason}</Badge>
+                          ) : (
+                            <span className="muted">待签到</span>
+                          )}
+                          {a.checkin_last_error && (
+                            <div className="cell-error tiny" title={a.checkin_last_error}>{a.checkin_last_error}</div>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="small">
                           {formatNumber(a.stats.requests)} 次 · {rate.toFixed(0)}%
                         </div>
                         <div className="tiny muted">
@@ -278,6 +296,13 @@ export default function Accounts({ notify }: { notify: (kind: "ok" | "err", mess
                             onClick={() => refresh(a)}
                           >
                             刷新
+                          </button>
+                          <button
+                            className="ghost small"
+                            disabled={busy === a.id || !a.enabled || a.invalid}
+                            onClick={() => checkin(a)}
+                          >
+                            签到
                           </button>
                           <button className="ghost small" onClick={() => openEdit(a)}>
                             编辑

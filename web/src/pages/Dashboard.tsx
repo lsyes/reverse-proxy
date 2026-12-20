@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, duration, formatNumber, formatRelative } from "../api";
 import { Badge, Empty, Icon, Stat, StatusBadge } from "../components";
-import type { Overview } from "../types";
+import type { CheckinSummary, Overview } from "../types";
 
 export default function Dashboard({
   notify,
@@ -15,11 +15,16 @@ export default function Dashboard({
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
   const [importing, setImporting] = useState(false);
+  const [checkin, setCheckin] = useState<CheckinSummary | null>(null);
 
   const load = async () => {
     try {
-      const d = await api<Overview>("/admin/api/overview");
+      const [d, c] = await Promise.all([
+        api<Overview>("/admin/api/overview"),
+        api<CheckinSummary>("/admin/api/checkin").catch(() => null),
+      ]);
       setData(d);
+      setCheckin(c);
       setError("");
     } catch (e: any) {
       setError(e?.message || "加载失败");
@@ -120,6 +125,13 @@ export default function Dashboard({
           value={duration(data.now - data.started_at)}
           sub={`模型缓存 ${data.models_cached} 个`}
           icon="models"
+        />
+        <Stat
+          label="今日签到"
+          value={checkin ? `${checkin.claimed_today} / ${checkin.eligible_total}` : "--"}
+          sub={checkin ? `累计 +${checkin.credits_today} credits` : "统计加载中"}
+          tone={checkin && checkin.eligible_total > 0 && checkin.claimed_today >= checkin.eligible_total ? "tone-green" : ""}
+          icon="check"
         />
       </div>
 

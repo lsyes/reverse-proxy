@@ -111,6 +111,18 @@ fn spawn_background(state: Arc<AppState>) {
         });
     }
 
+    // #1 daily check-in: opt-in, serial with a gap between accounts.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                state.checkin_due_accounts().await;
+            }
+        });
+    }
+
     // Refresh the model catalogue.
     {
         let state = state.clone();

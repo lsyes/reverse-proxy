@@ -164,6 +164,17 @@ export default function SettingsPage({
             <small className="hint">距离过期还有多久时自动调用刷新接口。</small>
           </label>
           <label className="field">
+            <span>签到询查间隔（秒）</span>
+            <input
+              type="number"
+              min={60}
+              max={86400}
+              value={settings.checkin_interval_secs ?? 1800}
+              onChange={(e) => set("checkin_interval_secs", Number(e.target.value) || 1800)}
+            />
+            <small className="hint">同一账号两次签到检查的最小间隔，默认 1800（30 分钟）。</small>
+          </label>
+          <label className="field">
             <span>本机认证文件</span>
             <input
               value={settings.local_auth_path}
@@ -183,6 +194,18 @@ export default function SettingsPage({
             <span>
               <strong>同步本机 WorkBuddy 会话</strong>
               <small>每分钟检查一次桌面端是否刷新了令牌，避免两边互相踢下线。</small>
+            </span>
+          </label>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={!!settings.checkin_enabled}
+              onChange={(e) => set("checkin_enabled", e.target.checked)}
+            />
+            <span className="switch-ui" />
+            <span>
+              <strong>每日自动签到</strong>
+              <small>默认关闭。仅对你有权使用的账号生效；每个账号每天最多领取一次，单账号最少间隔见下方。开启后代理会对账号池中可用账号查询并领取每日签到积分。</small>
             </span>
           </label>
           <label className="switch">

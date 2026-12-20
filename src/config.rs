@@ -8,6 +8,15 @@ pub struct Config {
     pub server: ServerConfig,
     pub upstream: UpstreamConfig,
     pub rotation: RotationConfig,
+    pub checkin: CheckinConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CheckinConfig {
+    pub enabled: Option<bool>,
+    pub interval_secs: Option<u64>,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

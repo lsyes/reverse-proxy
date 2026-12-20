@@ -6,7 +6,9 @@ use crate::store::{
     decode_jwt_claims, jwt_expires_at_ms, normalize_epoch_ms, Account, ApiKey, RequestRecord,
     Settings, Store,
 };
-use crate::upstream::{is_retryable, parse_upstream_error, UpstreamClient};
+use crate::upstream::{
+    is_retryable, parse_upstream_error, CheckinError, CheckinOutcome, UpstreamClient,
+};
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use futures_util::StreamExt;
@@ -69,6 +71,15 @@ impl AppState {
         }
         if let Some(v) = config.server.require_api_key {
             store.settings.require_api_key = v;
+        }
+        if let Some(v) = config.checkin.enabled {
+            store.settings.checkin_enabled = v;
+        }
+        if let Some(v) = config.checkin.interval_secs {
+            store.settings.checkin_interval_secs = v;
+        }
+        if let Some(v) = config.checkin.endpoint.clone() {
+            store.settings.checkin_endpoint = Some(v).filter(|s| !s.trim().is_empty());
         }
         store.ensure_default_key();
         store.save(&data_dir)?;
@@ -158,6 +169,7 @@ impl AppState {
             .cloned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_account(
         &self,
         name: String,
@@ -873,6 +885,296 @@ impl AppState {
     }
 }
 
+// --------------------------------------------------------------- #1 check-in
+
+/// Local calendar date `YYYY-MM-DD` used only for throttling/logging; the
+/// authoritative "did I check in today" answer is the upstream's
+/// `today_checked_in` flag.
+pub fn local_date(now_ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".into())
+}
+
+/// Whether the background scheduler may query/claim for this account now.
+pub fn checkin_due(acc: &Account, settings: &Settings, now: i64) -> bool {
+    if !settings.checkin_enabled
+        || !acc.enabled
+        || acc.invalid
+        || acc.cooldown_until.unwrap_or(0) > now
+    {
+        return false;
+    }
+    if acc.checkin_skip_reason.is_some() {
+        return false;
+    }
+    if let Some(last) = acc.checkin_last_at {
+        let interval = settings.checkin_interval_secs.saturating_mul(1000) as i64;
+        if now.saturating_sub(last) < interval {
+            return false;
+        }
+    }
+    let checked_today = acc.checkin_last_date.as_deref() == Some(local_date(now).as_str())
+        && acc.checkin_checked_in == Some(true);
+    !checked_today
+}
+
+impl AppState {
+    fn checkin_endpoint(&self, acc: &Account, settings: &Settings) -> String {
+        settings
+            .checkin_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| acc.effective_endpoint(&self.config.upstream.endpoint))
+            .to_string()
+    }
+
+    async fn update_account_fields(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Account),
+    ) -> Option<Account> {
+        let mut store = self.store.write().await;
+        let acc = store
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == id || a.uid == id)?;
+        f(acc);
+        let out = acc.clone();
+        drop(store);
+        self.save_now().await;
+        Some(out)
+    }
+
+    /// Query status and claim today's credits for one account.
+    ///
+    /// `force` is used by the manual admin trigger; the scheduler only calls
+    /// accounts passing [`checkin_due`]. The upstream's `today_checked_in` is
+    /// the only authority for idempotency; `1001` is treated as success too.
+    pub async fn checkin_account(&self, id: &str, _force: bool) -> Result<Value, ApiError> {
+        let acc = self.account(id).await.ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "account not found")
+        })?;
+        if !acc.enabled || acc.invalid {
+            return Err(ApiError::bad_request("account is disabled or invalid"));
+        }
+        let settings = self.settings().await;
+        let endpoint = self.checkin_endpoint(&acc, &settings);
+
+        let status = match self
+            .http
+            .checkin_status(&endpoint, &acc.access_token, &acc.uid)
+            .await
+        {
+            Ok(s) => s,
+            Err(CheckinError::Unauthorized) => {
+                let fresh = self.refresh_account(&acc.id, true).await?;
+                let ep = self.checkin_endpoint(&fresh, &settings);
+                match self
+                    .http
+                    .checkin_status(&ep, &fresh.access_token, &fresh.uid)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => return self.record_checkin_error(&acc.id, e).await,
+                }
+            }
+            Err(e) => return self.record_checkin_error(&acc.id, e).await,
+        };
+
+        let now = now_ms();
+        if !status.active {
+            self.update_account_fields(&acc.id, |a| {
+                a.checkin_last_at = Some(now);
+                a.checkin_last_date = Some(local_date(now));
+                a.checkin_checked_in = Some(false);
+                a.checkin_skip_reason = Some("inactive".into());
+                a.checkin_last_error = None;
+            })
+            .await;
+            return Ok(json!({"status": "inactive", "outcome": "inactive"}));
+        }
+        if status.today_checked_in {
+            self.update_account_fields(&acc.id, |a| {
+                a.checkin_last_at = Some(now);
+                a.checkin_last_date = Some(local_date(now));
+                a.checkin_checked_in = Some(true);
+                a.checkin_last_streak = Some(status.streak_days);
+                a.checkin_skip_reason = None;
+                a.checkin_last_error = None;
+            })
+            .await;
+            tracing::info!(account = %acc.name, streak_days = status.streak_days, "check-in already done today");
+            return Ok(json!({
+                "status": "already_checked_in",
+                "outcome": "already_checked_in",
+                "streak_days": status.streak_days,
+            }));
+        }
+
+        let acc = self.account(&acc.id).await.unwrap_or(acc);
+        let endpoint = self.checkin_endpoint(&acc, &settings);
+        let claim = match self
+            .http
+            .checkin_claim(&endpoint, &acc.access_token, &acc.uid)
+            .await
+        {
+            Ok(o) => o,
+            Err(CheckinError::Unauthorized) => {
+                let fresh = self.refresh_account(&acc.id, true).await?;
+                let ep = self.checkin_endpoint(&fresh, &settings);
+                match self
+                    .http
+                    .checkin_claim(&ep, &fresh.access_token, &fresh.uid)
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(e) => return self.record_checkin_error(&acc.id, e).await,
+                }
+            }
+            Err(e) => return self.record_checkin_error(&acc.id, e).await,
+        };
+
+        let now = now_ms();
+        match claim {
+            CheckinOutcome::Claimed {
+                credit,
+                streak_days,
+                is_streak_day,
+            } => {
+                self.update_account_fields(&acc.id, |a| {
+                    a.checkin_last_at = Some(now);
+                    a.checkin_last_date = Some(local_date(now));
+                    a.checkin_checked_in = Some(true);
+                    a.checkin_last_credit = Some(credit);
+                    a.checkin_last_streak = Some(streak_days);
+                    a.checkin_skip_reason = None;
+                    a.checkin_last_error = None;
+                })
+                .await;
+                tracing::info!(
+                    account = %acc.name,
+                    credit,
+                    streak_days,
+                    is_streak_day,
+                    "check-in done"
+                );
+                Ok(json!({
+                    "status": "claimed",
+                    "outcome": "claimed",
+                    "credit": credit,
+                    "streak_days": streak_days,
+                    "is_streak_day": is_streak_day,
+                }))
+            }
+            CheckinOutcome::AlreadyClaimed => {
+                self.update_account_fields(&acc.id, |a| {
+                    a.checkin_last_at = Some(now);
+                    a.checkin_last_date = Some(local_date(now));
+                    a.checkin_checked_in = Some(true);
+                    a.checkin_last_streak = Some(status.streak_days);
+                    a.checkin_skip_reason = None;
+                    a.checkin_last_error = None;
+                })
+                .await;
+                tracing::info!(account = %acc.name, "check-in already claimed upstream (1001)");
+                Ok(json!({
+                    "status": "already_claimed",
+                    "outcome": "already_claimed",
+                    "streak_days": status.streak_days,
+                }))
+            }
+            CheckinOutcome::NotEligible(reason) => {
+                self.update_account_fields(&acc.id, |a| {
+                    a.checkin_last_at = Some(now);
+                    a.checkin_last_date = Some(local_date(now));
+                    a.checkin_skip_reason = Some("not_eligible".into());
+                    a.checkin_last_error = None;
+                })
+                .await;
+                tracing::info!(account = %acc.name, reason = %reason, "check-in skipped: not eligible");
+                Ok(json!({
+                    "status": "skipped",
+                    "outcome": "not_eligible",
+                    "reason": reason,
+                }))
+            }
+            CheckinOutcome::Ended(reason) => {
+                // The activity is over: stop all background attempts but leave
+                // the user able to trigger a manual retry from the UI.
+                self.update_account_fields(&acc.id, |a| {
+                    a.checkin_last_at = Some(now);
+                    a.checkin_last_date = Some(local_date(now));
+                    a.checkin_skip_reason = Some("ended".into());
+                    a.checkin_last_error = None;
+                })
+                .await;
+                tracing::info!(account = %acc.name, reason = %reason, "check-in activity ended");
+                Ok(json!({
+                    "status": "skipped",
+                    "outcome": "ended",
+                    "reason": reason,
+                }))
+            }
+            CheckinOutcome::Failed { code, msg } => {
+                let message = format!("business error {code}: {msg}");
+                self.update_account_fields(&acc.id, |a| {
+                    a.checkin_last_at = Some(now);
+                    a.checkin_last_date = Some(local_date(now));
+                    a.checkin_last_error = Some(crate::upstream::truncate(&message, 300));
+                })
+                .await;
+                tracing::warn!(account = %acc.name, %message, "check-in failed");
+                Ok(json!({
+                    "status": "error",
+                    "outcome": "failed",
+                    "code": code,
+                    "error": message,
+                }))
+            }
+        }
+    }
+
+    async fn record_checkin_error(&self, id: &str, err: CheckinError) -> Result<Value, ApiError> {
+        let now = now_ms();
+        let message = crate::upstream::truncate(&err.to_string(), 300);
+        self.update_account_fields(id, |a| {
+            a.checkin_last_at = Some(now);
+            a.checkin_last_error = Some(message.clone());
+        })
+        .await;
+        if matches!(err, CheckinError::Unauthorized) {
+            return Err(ApiError::upstream(
+                StatusCode::UNAUTHORIZED,
+                format!("check-in unauthorized: {message}"),
+                None,
+            ));
+        }
+        Ok(json!({"status": "error", "outcome": "error", "error": message}))
+    }
+
+    /// Background entry point for check-ins.
+    pub async fn checkin_due_accounts(&self) {
+        let settings = self.settings().await;
+        if !settings.checkin_enabled {
+            return;
+        }
+        for acc in self.accounts().await {
+            if !checkin_due(&acc, &settings, now_ms()) {
+                continue;
+            }
+            if let Err(e) = self.checkin_account(&acc.id, false).await {
+                tracing::warn!(account = %acc.name, "check-in failed: {}", e.message);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+}
+
 pub struct LocalAuth {
     pub uid: String,
     pub name: String,
@@ -1139,5 +1441,68 @@ impl AppState {
                 None,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+    use crate::store::Settings;
+
+    fn account(id: &str) -> Account {
+        let mut a = Account::new("acc".into(), "tok".into());
+        a.id = id.into();
+        a
+    }
+
+    #[test]
+    fn checkin_due_respects_switch_skip_and_interval() {
+        let now = 1_000_000_000i64;
+        let mut s = Settings::default();
+        let acc = account("a");
+        assert!(!checkin_due(&acc, &s, now), "default off");
+
+        s.checkin_enabled = true;
+        assert!(checkin_due(&acc, &s, now));
+        s.checkin_enabled = false;
+
+        s.checkin_enabled = true;
+        let mut skipped = acc.clone();
+        skipped.checkin_skip_reason = Some("not_eligible".into());
+        assert!(!checkin_due(&skipped, &s, now), "skip reason stops");
+
+        let mut recent = acc.clone();
+        recent.checkin_last_at = Some(now - 1000);
+        assert!(!checkin_due(&recent, &s, now), "interval not elapsed");
+        recent.checkin_last_at = Some(now - 3_600_000);
+        assert!(checkin_due(&recent, &s, now), "interval elapsed");
+
+        let mut done = acc.clone();
+        done.checkin_last_date = Some(local_date(now));
+        done.checkin_checked_in = Some(true);
+        done.checkin_last_at = None;
+        assert!(!checkin_due(&done, &s, now), "already checked in today");
+
+        let mut disabled = acc.clone();
+        disabled.enabled = false;
+        assert!(!checkin_due(&disabled, &s, now));
+        let mut invalid = acc.clone();
+        invalid.invalid = true;
+        assert!(!checkin_due(&invalid, &s, now));
+    }
+
+    #[test]
+    fn old_account_json_loads_without_new_fields() {
+        let raw = r#"{"id":"a","name":"n","uid":"u","access_token":"t","expires_at":null,"refresh_expires_at":null,"endpoint":null,"enabled":true,"invalid":false,"cooldown_until":null,"last_error":null,"last_used_at":null,"last_refresh_at":null,"weight":1,"created_at":1,"stats":{"requests":0,"successes":0,"failures":0,"prompt_tokens":0,"completion_tokens":0,"total_latency_ms":0}}"#;
+        let acc: Account = serde_json::from_str(raw).expect("old account");
+        assert!(acc.checkin_last_at.is_none());
+    }
+
+    #[test]
+    fn old_settings_json_loads_with_defaults() {
+        let raw = r#"{"rotation_strategy":"round_robin","max_retries":3,"cooldown_secs":60,"failure_cooldown_secs":15,"refresh_before_secs":300,"sync_local_auth":true,"local_auth_path":"x","require_api_key":true,"default_model":"auto"}"#;
+        let s: Settings = serde_json::from_str(raw).expect("old settings");
+        assert!(!s.checkin_enabled);
+        assert_eq!(s.checkin_interval_secs, 1800);
     }
 }

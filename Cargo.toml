@@ -12,6 +12,7 @@ async-stream = "0.3"
 axum = { version = "0.8.9", features = ["macros"] }
 base64 = "0.23"
 bytes = "1.12.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
 mime_guess = "2.0.5"
 rand = "0.10.3"

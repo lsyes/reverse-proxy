@@ -209,6 +209,8 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `PATCH/DELETE` | `/admin/api/accounts/{id}` | 修改 / 删除账号（支持替换令牌） |
 | `POST` | `/admin/api/accounts/{id}/refresh` | 强制刷新令牌 |
 | `POST` | `/admin/api/accounts/{id}/test` | 连通性测试 |
+| `GET` | `/admin/api/checkin` | 每日签到汇总（默认关闭，需在设置开启） |
+| `POST` | `/admin/api/accounts/{id}/checkin` | 手动触发单个账号签到 |
 | `POST` | `/admin/api/accounts/import-local` | 导入本机登录态 |
 | `GET` | `/admin/api/models?refresh=1` | 模型目录（可强制刷新） |
 | `GET/POST` | `/admin/api/keys` | 列出 / 创建客户端密钥 |
@@ -216,6 +218,10 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `GET/PUT` | `/admin/api/settings` | 读取 / 保存设置 |
 | `GET` | `/admin/api/logs` | 最近 100 条请求与总计 |
 | `GET` | `/admin/api/info` | 版本、监听地址、上游地址 |
+
+## 每日签到（默认关闭）
+
+`Settings.checkin_enabled` 默认 `false`，开启后后台每 10 分钟巡检一次，对可用账号查询 `checkin-activity-status`，未签到才调用 `daily-checkin`。同一账号每天最多一次真实领取（`1001` 也按已签处理），单账号最少间隔 `checkin_interval_secs`（默认 1800）。`1002` 记 `not_eligible`、`1003` 记 `ended` 并停止后台重试；401 先刷新令牌再重试一次。可在账号页手动「签到」排障。配置示例见 `config.example.toml` 的 `[checkin]`。
 
 ## 数据与安全
 

@@ -27,6 +27,35 @@ export interface Account {
   last_refresh_at: number | null;
   last_error: string | null;
   stats: AccountStats;
+  checkin_last_at?: number | null;
+  checkin_last_date?: string | null;
+  checkin_checked_in?: boolean | null;
+  checkin_last_credit?: number | null;
+  checkin_last_streak?: number | null;
+  checkin_last_error?: string | null;
+  checkin_skip_reason?: string | null;
+}
+
+export interface CheckinSummary {
+  enabled: boolean;
+  interval_secs: number;
+  today: string;
+  accounts: Array<{
+    id: string;
+    name: string;
+    status: string;
+    eligible: boolean;
+    today_checked_in: boolean;
+    credit: number | null;
+    streak_days: number | null;
+    last_at: number | null;
+    error: string | null;
+    skip_reason: string | null;
+  }>;
+  credits_today: number;
+  claimed_today: number;
+  eligible_total: number;
+  total: number;
 }
 
 export interface RequestRecord {
@@ -67,6 +96,9 @@ export interface Settings {
   local_auth_path: string;
   require_api_key: boolean;
   default_model: string;
+  checkin_enabled?: boolean;
+  checkin_interval_secs?: number;
+  checkin_endpoint?: string | null;
 }
 
 export interface Overview {

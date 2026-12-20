@@ -71,6 +71,21 @@ pub struct Account {
     pub created_at: i64,
     #[serde(default)]
     pub stats: AccountStats,
+    // --- #1 daily check-in state (all optional so old state.json loads) ---
+    #[serde(default)]
+    pub checkin_last_at: Option<i64>,
+    #[serde(default)]
+    pub checkin_last_date: Option<String>,
+    #[serde(default)]
+    pub checkin_checked_in: Option<bool>,
+    #[serde(default)]
+    pub checkin_last_credit: Option<i64>,
+    #[serde(default)]
+    pub checkin_last_streak: Option<i64>,
+    #[serde(default)]
+    pub checkin_last_error: Option<String>,
+    #[serde(default)]
+    pub checkin_skip_reason: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -104,6 +119,13 @@ impl Account {
             weight: 1,
             created_at: now_ms(),
             stats: AccountStats::default(),
+            checkin_last_at: None,
+            checkin_last_date: None,
+            checkin_checked_in: None,
+            checkin_last_credit: None,
+            checkin_last_streak: None,
+            checkin_last_error: None,
+            checkin_skip_reason: None,
         }
     }
 
@@ -148,6 +170,7 @@ pub struct ApiKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub rotation_strategy: String,
     pub max_retries: usize,
@@ -158,6 +181,16 @@ pub struct Settings {
     pub local_auth_path: String,
     pub require_api_key: bool,
     pub default_model: String,
+    #[serde(default)]
+    pub checkin_enabled: bool,
+    #[serde(default = "default_checkin_interval")]
+    pub checkin_interval_secs: u64,
+    #[serde(default)]
+    pub checkin_endpoint: Option<String>,
+}
+
+fn default_checkin_interval() -> u64 {
+    1800
 }
 
 impl Default for Settings {
@@ -173,6 +206,9 @@ impl Default for Settings {
                 "~/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info".into(),
             require_api_key: true,
             default_model: "auto".into(),
+            checkin_enabled: false,
+            checkin_interval_secs: 1800,
+            checkin_endpoint: None,
         }
     }
 }

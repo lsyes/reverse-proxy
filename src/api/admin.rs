@@ -1,5 +1,5 @@
 use crate::error::{ApiError, ApiResult};
-use crate::state::{now_ms, SharedState};
+use crate::state::{local_date, now_ms, SharedState};
 use crate::store::{Account, Settings};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -27,6 +27,14 @@ fn account_dto(a: &Account, now: i64) -> Value {
         "last_refresh_at": a.last_refresh_at,
         "last_error": a.last_error,
         "stats": a.stats,
+        // #1 daily check-in snapshot
+        "checkin_last_at": a.checkin_last_at,
+        "checkin_last_date": a.checkin_last_date,
+        "checkin_checked_in": a.checkin_checked_in,
+        "checkin_last_credit": a.checkin_last_credit,
+        "checkin_last_streak": a.checkin_last_streak,
+        "checkin_last_error": a.checkin_last_error,
+        "checkin_skip_reason": a.checkin_skip_reason,
     })
 }
 
@@ -245,8 +253,70 @@ pub async fn put_settings(
     s.cooldown_secs = s.cooldown_secs.clamp(1, 3600);
     s.failure_cooldown_secs = s.failure_cooldown_secs.clamp(1, 3600);
     s.refresh_before_secs = s.refresh_before_secs.clamp(0, 86_400);
+    s.checkin_interval_secs = s.checkin_interval_secs.clamp(60, 86_400);
+    s.checkin_endpoint = s
+        .checkin_endpoint
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     state.update_settings(s.clone()).await;
     Ok(Json(json!({"settings": s})).into_response())
+}
+
+// --------------------------------------------------------------- #1 check-in
+
+pub async fn get_checkin(State(state): State<SharedState>) -> Response {
+    let settings = state.settings().await;
+    let now = now_ms();
+    let today = local_date(now);
+    let accounts = state.accounts().await;
+    let mut list = Vec::new();
+    let mut credits_today = 0i64;
+    let mut claimed_today = 0i64;
+    let mut eligible_total = 0i64;
+    for a in accounts {
+        let eligible = a.enabled && !a.invalid;
+        if eligible {
+            eligible_total += 1;
+        }
+        let checked_today = a.checkin_last_date.as_deref() == Some(today.as_str())
+            && a.checkin_checked_in == Some(true);
+        if checked_today {
+            claimed_today += 1;
+            credits_today += a.checkin_last_credit.unwrap_or(0);
+        }
+        list.push(json!({
+            "id": a.id,
+            "name": a.name,
+            "status": a.public_status(now),
+            "eligible": eligible,
+            "today_checked_in": checked_today,
+            "checked_in": a.checkin_checked_in,
+            "credit": a.checkin_last_credit,
+            "streak_days": a.checkin_last_streak,
+            "last_at": a.checkin_last_at,
+            "last_date": a.checkin_last_date,
+            "error": a.checkin_last_error,
+            "skip_reason": a.checkin_skip_reason,
+        }));
+    }
+    Json(json!({
+        "enabled": settings.checkin_enabled,
+        "interval_secs": settings.checkin_interval_secs,
+        "today": today,
+        "accounts": list,
+        "credits_today": credits_today,
+        "claimed_today": claimed_today,
+        "eligible_total": eligible_total,
+        "total": eligible_total,
+    }))
+    .into_response()
+}
+
+pub async fn account_checkin(State(state): State<SharedState>, Path(id): Path<String>) -> Response {
+    match state.checkin_account(&id, true).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 pub async fn logs(State(state): State<SharedState>) -> Response {

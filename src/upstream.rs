@@ -148,6 +148,245 @@ impl UpstreamClient {
     }
 }
 
+// ------------------------------------------------------------------ check-in
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CheckinStatus {
+    pub active: bool,
+    pub today_checked_in: bool,
+    pub streak_days: i64,
+    pub daily_credit: i64,
+    pub today_credit: i64,
+    pub is_streak_day: bool,
+    pub next_streak_day: i64,
+    pub end_time: Option<String>,
+    pub activity_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckinOutcome {
+    Claimed {
+        credit: i64,
+        streak_days: i64,
+        is_streak_day: bool,
+    },
+    AlreadyClaimed,
+    NotEligible(String),
+    Ended(String),
+    Failed {
+        code: i64,
+        msg: String,
+    },
+}
+
+/// Auth/transport/business failure shared by the billing and check-in calls.
+///
+/// The gateway answers a bad token with HTTP 401 and a plain `{error: ...}`
+/// object, not the usual `{code, msg}` envelope, so status is classified
+/// before the JSON body is parsed.
+#[derive(Debug, Clone)]
+pub enum CheckinError {
+    Unauthorized,
+    Http(u16, String),
+    Business(i64, String),
+    Decode(String),
+}
+
+impl std::fmt::Display for CheckinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckinError::Unauthorized => write!(f, "upstream returned HTTP 401"),
+            CheckinError::Http(status, body) => {
+                write!(
+                    f,
+                    "upstream returned HTTP {status}: {}",
+                    truncate(body, 300)
+                )
+            }
+            CheckinError::Business(code, msg) => write!(f, "upstream business error {code}: {msg}"),
+            CheckinError::Decode(msg) => write!(f, "invalid upstream response: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CheckinError {}
+
+fn value_i64(v: &Value) -> i64 {
+    v.as_i64()
+        .or_else(|| v.as_u64().map(|n| n as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .unwrap_or(0)
+}
+
+fn value_bool(v: &Value) -> bool {
+    v.as_bool()
+        .or_else(|| v.as_str().map(|s| matches!(s, "true" | "1")))
+        .unwrap_or(false)
+}
+
+/// Parse `checkin-activity-status`. Pure so it can be tested without network.
+pub fn parse_checkin_status(status: u16, body: &str) -> Result<CheckinStatus, CheckinError> {
+    if status == 401 {
+        return Err(CheckinError::Unauthorized);
+    }
+    if !(200..300).contains(&status) {
+        return Err(CheckinError::Http(status, truncate(body, 500)));
+    }
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| CheckinError::Decode(format!("not json: {}", truncate(body, 200))))?;
+    let code = v.get("code").map(value_i64).unwrap_or(0);
+    if code != 0 {
+        let msg = v
+            .get("msg")
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Err(CheckinError::Business(code, msg));
+    }
+    let data = v
+        .get("data")
+        .filter(|d| d.is_object())
+        .ok_or_else(|| CheckinError::Decode("check-in status missing data".into()))?;
+    Ok(CheckinStatus {
+        active: data.get("active").map(value_bool).unwrap_or(false),
+        today_checked_in: data
+            .get("today_checked_in")
+            .map(value_bool)
+            .unwrap_or(false),
+        streak_days: data.get("streak_days").map(value_i64).unwrap_or(0),
+        daily_credit: data.get("daily_credit").map(value_i64).unwrap_or(0),
+        today_credit: data.get("today_credit").map(value_i64).unwrap_or(0),
+        is_streak_day: data.get("is_streak_day").map(value_bool).unwrap_or(false),
+        next_streak_day: data.get("next_streak_day").map(value_i64).unwrap_or(0),
+        end_time: data
+            .get("end_time")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        activity_name: data
+            .get("activity_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    })
+}
+
+/// Parse `daily-checkin`.
+pub fn parse_checkin_claim(status: u16, body: &str) -> Result<CheckinOutcome, CheckinError> {
+    if status == 401 {
+        return Err(CheckinError::Unauthorized);
+    }
+    if !(200..300).contains(&status) {
+        return Err(CheckinError::Http(status, truncate(body, 500)));
+    }
+    let v: Value = serde_json::from_str(body)
+        .map_err(|_| CheckinError::Decode(format!("not json: {}", truncate(body, 200))))?;
+    let code = v.get("code").map(value_i64).unwrap_or(-1);
+    let msg = v
+        .get("msg")
+        .or_else(|| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match code {
+        0 => {
+            let data = v
+                .get("data")
+                .filter(|d| d.is_object())
+                .ok_or_else(|| CheckinError::Decode("check-in claim missing data".into()))?;
+            Ok(CheckinOutcome::Claimed {
+                credit: data.get("credit").map(value_i64).unwrap_or(0),
+                streak_days: data.get("streak_days").map(value_i64).unwrap_or(0),
+                is_streak_day: data.get("is_streak_day").map(value_bool).unwrap_or(false),
+            })
+        }
+        1001 => Ok(CheckinOutcome::AlreadyClaimed),
+        1002 => Ok(CheckinOutcome::NotEligible(if msg.is_empty() {
+            "not eligible".into()
+        } else {
+            msg
+        })),
+        1003 => Ok(CheckinOutcome::Ended(if msg.is_empty() {
+            "activity ended".into()
+        } else {
+            msg
+        })),
+        other => Ok(CheckinOutcome::Failed {
+            code: other,
+            msg: if msg.is_empty() {
+                format!("check-in failed with code {other}")
+            } else {
+                msg
+            },
+        }),
+    }
+}
+
+impl UpstreamClient {
+    /// Build the shared billing/check-in request headers.
+    fn billing_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        token: &str,
+        uid: &str,
+        lang: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = req
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("User-Agent", &self.cfg.user_agent);
+        if !uid.is_empty() {
+            req = req.header("X-User-Id", uid);
+        }
+        if let Some(lang) = lang.filter(|s| !s.is_empty()) {
+            req = req.header("Accept-Language", lang);
+        }
+        req
+    }
+
+    pub async fn checkin_status(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+    ) -> Result<CheckinStatus, CheckinError> {
+        let url = format!(
+            "{}/v2/billing/meter/checkin-activity-status",
+            Self::base(endpoint)
+        );
+        let req = self.billing_headers(self.http.post(&url), token, uid, None);
+        let resp = req
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| CheckinError::Http(0, format!("{e:#}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        parse_checkin_status(status, &text)
+    }
+
+    pub async fn checkin_claim(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+    ) -> Result<CheckinOutcome, CheckinError> {
+        let url = format!("{}/v2/billing/meter/daily-checkin", Self::base(endpoint));
+        let req = self.billing_headers(self.http.post(&url), token, uid, None);
+        let resp = req
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| CheckinError::Http(0, format!("{e:#}")))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        parse_checkin_claim(status, &text)
+    }
+}
+
 pub fn parse_upstream_error(status: StatusCode, body: &str) -> (String, Option<String>) {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let code = v.get("code").and_then(value_to_code).or_else(|| {
@@ -247,5 +486,110 @@ mod tests {
     fn truncates_on_char_boundaries() {
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("你好世界", 2), "你好...");
+    }
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+
+    fn status_body(extra: &str) -> String {
+        format!(
+            r#"{{"code":0,"msg":"ok","data":{{"active":true,"today_checked_in":false,"streak_days":3,"daily_credit":100,"today_credit":100,"is_streak_day":false,"next_streak_day":4,"end_time":"2026-12-31 23:59:59","activity_name":"Buddy 加油站"{extra}}}}}"#
+        )
+    }
+
+    #[test]
+    fn parse_status_ok() {
+        let s = parse_checkin_status(200, &status_body("")).expect("status");
+        assert!(s.active);
+        assert!(!s.today_checked_in);
+        assert_eq!(s.streak_days, 3);
+        assert_eq!(s.daily_credit, 100);
+        assert_eq!(s.end_time.as_deref(), Some("2026-12-31 23:59:59"));
+        assert_eq!(s.activity_name.as_deref(), Some("Buddy 加油站"));
+    }
+
+    #[test]
+    fn parse_status_inactive_and_checked_in() {
+        let body = r#"{"code":0,"data":{"active":false,"today_checked_in":true}}"#;
+        let s = parse_checkin_status(200, body).unwrap();
+        assert!(!s.active);
+        assert!(s.today_checked_in);
+        assert_eq!(s.streak_days, 0);
+    }
+
+    #[test]
+    fn parse_status_missing_data_and_non_json() {
+        assert!(matches!(
+            parse_checkin_status(200, r#"{"code":0,"msg":"ok"}"#),
+            Err(CheckinError::Decode(_))
+        ));
+        assert!(matches!(
+            parse_checkin_status(200, "<html>bad</html>"),
+            Err(CheckinError::Decode(_))
+        ));
+        assert!(matches!(
+            parse_checkin_status(401, r#"{"error":"invalid_token"}"#),
+            Err(CheckinError::Unauthorized)
+        ));
+        assert!(matches!(
+            parse_checkin_status(500, "oops"),
+            Err(CheckinError::Http(500, _))
+        ));
+        assert!(matches!(
+            parse_checkin_status(200, r#"{"code":-1,"msg":"boom"}"#),
+            Err(CheckinError::Business(-1, _))
+        ));
+    }
+
+    #[test]
+    fn parse_claim_outcomes() {
+        let ok = r#"{"code":0,"msg":"ok","data":{"credit":100,"streak_days":4,"is_streak_day":false,"credit_delayed":false,"message":""}}"#;
+        match parse_checkin_claim(200, ok).unwrap() {
+            CheckinOutcome::Claimed {
+                credit,
+                streak_days,
+                is_streak_day,
+            } => {
+                assert_eq!(credit, 100);
+                assert_eq!(streak_days, 4);
+                assert!(!is_streak_day);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_checkin_claim(200, r#"{"code":1001,"msg":"already claimed"}"#).unwrap(),
+            CheckinOutcome::AlreadyClaimed
+        ));
+        assert!(matches!(
+            parse_checkin_claim(200, r#"{"code":1002,"msg":"not eligible"}"#).unwrap(),
+            CheckinOutcome::NotEligible(_)
+        ));
+        assert!(matches!(
+            parse_checkin_claim(200, r#"{"code":1003,"msg":"event ended"}"#).unwrap(),
+            CheckinOutcome::Ended(_)
+        ));
+        assert!(matches!(
+            parse_checkin_claim(200, r#"{"code":-1,"msg":"oops"}"#).unwrap(),
+            CheckinOutcome::Failed { code: -1, .. }
+        ));
+        assert!(matches!(
+            parse_checkin_claim(401, r#"{"error":"invalid_token"}"#),
+            Err(CheckinError::Unauthorized)
+        ));
+        assert!(matches!(
+            parse_checkin_claim(200, r#"{"code":0}"#),
+            Err(CheckinError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn parse_claim_delayed_credit_maps_like_success() {
+        let ok = r#"{"code":0,"data":{"credit":100,"streak_days":1,"is_streak_day":true,"credit_delayed":true}}"#;
+        assert!(matches!(
+            parse_checkin_claim(200, ok).unwrap(),
+            CheckinOutcome::Claimed { credit: 100, .. }
+        ));
     }
 }
