@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use futures_util::StreamExt;
 use reqwest::Response;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -769,6 +770,32 @@ impl AppState {
         })
     }
 
+    /// Desktop WorkBuddy keeps a copy of each session in the auth directory
+    /// (`workbuddy-desktop.<timestamp>...info`) when switching accounts, while
+    /// `workbuddy-desktop.info` only tracks the most recent login. Scanning the
+    /// directory lets the proxy pick up rotations for accounts that are no
+    /// longer the active desktop session.
+    fn read_local_auth_candidates(path: &Path) -> Vec<LocalAuth> {
+        let mut out = Vec::new();
+        if let Ok(local) = Self::read_local_auth(path) {
+            out.push(local);
+        }
+        if let Some(dir) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p == path || p.extension().and_then(|s| s.to_str()) != Some("info") {
+                        continue;
+                    }
+                    if let Ok(local) = Self::read_local_auth(&p) {
+                        out.push(local);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub async fn import_local_auth(&self) -> Result<Account, ApiError> {
         let configured_path = self.settings().await.local_auth_path;
         let path = self.local_auth_path().await.ok_or_else(|| {
@@ -786,6 +813,7 @@ impl AppState {
             a.refresh_expires_at = local.refresh_expires_at;
             a.invalid = false;
             a.cooldown_until = None;
+            a.last_error = None;
             let out = a.clone();
             drop(store);
             self.save_now().await;
@@ -802,36 +830,67 @@ impl AppState {
         Ok(acc)
     }
 
-    /// Pull fresh tokens written by the desktop app, but never overwrite a token
-    /// that is newer than the one on disk.
+    /// Pull fresh tokens written by the desktop app, including archived session
+    /// files, but never overwrite a token that is newer than the one on disk.
     pub async fn sync_local_auth(&self) {
         let Some(path) = self.local_auth_path().await else {
             return;
         };
-        let Ok(local) = Self::read_local_auth(&path) else {
+        let candidates = Self::read_local_auth_candidates(&path);
+        if candidates.is_empty() {
             return;
-        };
+        }
+        let mut freshest: HashMap<String, (i64, LocalAuth)> = HashMap::new();
+        for local in candidates {
+            if local.uid.is_empty() {
+                continue;
+            }
+            let freshness = auth_freshness(
+                local.expires_at,
+                local.refresh_token.as_deref(),
+                local.refresh_expires_at,
+            );
+            let slot = freshest
+                .entry(local.uid.clone())
+                .or_insert((freshness, local.clone()));
+            if freshness > slot.0 {
+                *slot = (freshness, local);
+            }
+        }
         let mut store = self.store.write().await;
-        let Some(a) = store.accounts.iter_mut().find(|a| a.uid == local.uid) else {
-            return;
-        };
-        let file_newer = match (local.expires_at, a.expires_at) {
-            (Some(f), Some(cur)) => f > cur + 1000,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if local.access_token != a.access_token && file_newer {
-            a.access_token = local.access_token;
+        let mut changed = false;
+        for a in store.accounts.iter_mut() {
+            let Some((local_freshness, local)) = freshest.get(&a.uid) else {
+                continue;
+            };
+            let cur_freshness = auth_freshness(
+                a.expires_at,
+                a.refresh_token.as_deref(),
+                a.refresh_expires_at,
+            );
+            if *local_freshness <= cur_freshness + 1000 {
+                continue;
+            }
+            let recovered = a.invalid;
+            a.access_token = local.access_token.clone();
             if local.refresh_token.is_some() {
-                a.refresh_token = local.refresh_token;
+                a.refresh_token = local.refresh_token.clone();
             }
             a.expires_at = local.expires_at;
             a.refresh_expires_at = local.refresh_expires_at;
             a.invalid = false;
             a.cooldown_until = None;
-            drop(store);
+            a.last_error = None;
+            changed = true;
+            if recovered {
+                tracing::info!(account = %a.name, "recovered invalid account from newer local WorkBuddy auth file");
+            } else {
+                tracing::info!(account = %a.name, "synced rotated token from local WorkBuddy auth file");
+            }
+        }
+        drop(store);
+        if changed {
             self.save_now().await;
-            tracing::info!("synced rotated token from local WorkBuddy auth file");
         }
     }
 
@@ -1537,6 +1596,7 @@ fn has_paid_package_in_summary(summary_resp: &Value) -> bool {
         })
 }
 
+#[derive(Clone)]
 pub struct LocalAuth {
     pub uid: String,
     pub name: String,
@@ -1544,6 +1604,18 @@ pub struct LocalAuth {
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
     pub refresh_expires_at: Option<i64>,
+}
+
+fn auth_freshness(
+    expires_at: Option<i64>,
+    refresh_token: Option<&str>,
+    refresh_expires_at: Option<i64>,
+) -> i64 {
+    refresh_token
+        .and_then(jwt_expires_at_ms)
+        .or(refresh_expires_at)
+        .or(expires_at)
+        .unwrap_or(0)
 }
 
 pub fn fallback_models() -> Vec<Value> {
@@ -1879,6 +1951,160 @@ mod feature_tests {
         assert!(acc.checkin_last_at.is_none());
         assert!(acc.credits_left.is_none());
         assert!(!acc.credits_unlimited);
+    }
+
+    #[test]
+    fn local_auth_sync_recovers_invalid_account_from_newer_refresh_token() {
+        let dir = std::env::temp_dir().join(format!("wb-sync-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let local_at = make_test_jwt(2_000_000_000);
+        let local_rt = make_test_jwt(2_100_000_000);
+        let stale_at = make_test_jwt(1_000_000_000);
+        let stale_rt = make_test_jwt(1_100_000_000);
+        let auth_file = dir.join("workbuddy-desktop.info");
+        let local = serde_json::json!({
+            "account": {"uid": "u1", "nickname": "177****1628"},
+            "auth": {
+                "accessToken": local_at,
+                "refreshToken": local_rt,
+                "expiresAt": 2_000_000_000i64
+            }
+        });
+        std::fs::write(&auth_file, serde_json::to_string(&local).unwrap()).expect("write auth");
+
+        let mut cfg = Config::default();
+        cfg.rotation.local_auth_path = Some(auth_file.to_string_lossy().into_owned());
+        let mut store = Store::load(&dir).expect("load store");
+        store.settings.local_auth_path = auth_file.to_string_lossy().into_owned();
+        let mut acc = Account::new("177****1628".into(), stale_at);
+        acc.uid = "u1".into();
+        acc.refresh_token = Some(stale_rt);
+        acc.expires_at = Some(1_000_000_000);
+        acc.invalid = true;
+        acc.last_error = Some("refresh token revoked".into());
+        store.accounts.push(acc);
+        store.save(&dir).expect("save store");
+
+        let state = AppState {
+            config: cfg,
+            data_dir: dir.clone(),
+            admin_token: "test".into(),
+            store: RwLock::new(store),
+            http: crate::upstream::UpstreamClient::new(Config::default().upstream).unwrap(),
+            rr: AtomicUsize::new(0),
+            models: RwLock::new(ModelCache::default()),
+            refresh_lock: Mutex::new(()),
+            save_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
+            started_at: 0,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            state.sync_local_auth().await;
+            let restored = state.account("u1").await.expect("account");
+            assert!(!restored.invalid, "invalid account should be recovered");
+            assert_eq!(restored.access_token, local_at);
+            assert_eq!(restored.refresh_token.as_deref(), Some(local_rt.as_str()));
+            assert_eq!(restored.last_error, None);
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_auth_sync_reads_archived_session_files() {
+        let dir = std::env::temp_dir().join(format!("wb-sync-archive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let active_at = make_test_jwt(2_000_000_000);
+        let active_rt = make_test_jwt(2_100_000_000);
+        let archived_at = make_test_jwt(3_000_000_000);
+        let archived_rt = make_test_jwt(3_100_000_000);
+        let stale_at = make_test_jwt(1_000_000_000);
+        let stale_rt = make_test_jwt(1_100_000_000);
+        let active_file = dir.join("workbuddy-desktop.info");
+        let archived_file = dir.join("workbuddy-desktop.2026-12-27T05-03-36-023Z.6515.info");
+        std::fs::write(
+            &active_file,
+            serde_json::to_string(&serde_json::json!({
+                "account": {"uid": "u1", "nickname": "177****1628"},
+                "auth": {
+                    "accessToken": active_at,
+                    "refreshToken": active_rt,
+                    "expiresAt": 2_000_000_000i64
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write active auth");
+        std::fs::write(
+            &archived_file,
+            serde_json::to_string(&serde_json::json!({
+                "account": {"uid": "u1", "nickname": "177****1628"},
+                "auth": {
+                    "accessToken": archived_at,
+                    "refreshToken": archived_rt,
+                    "expiresAt": 3_000_000_000i64
+                }
+            }))
+            .unwrap(),
+        )
+        .expect("write archived auth");
+
+        let mut cfg = Config::default();
+        cfg.rotation.local_auth_path = Some(active_file.to_string_lossy().into_owned());
+        let mut store = Store::load(&dir).expect("load store");
+        store.settings.local_auth_path = active_file.to_string_lossy().into_owned();
+        let mut acc = Account::new("177****1628".into(), stale_at);
+        acc.uid = "u1".into();
+        acc.refresh_token = Some(stale_rt);
+        acc.expires_at = Some(1_000_000_000);
+        acc.invalid = true;
+        store.accounts.push(acc);
+        store.save(&dir).expect("save store");
+
+        let state = AppState {
+            config: cfg,
+            data_dir: dir.clone(),
+            admin_token: "test".into(),
+            store: RwLock::new(store),
+            http: crate::upstream::UpstreamClient::new(Config::default().upstream).unwrap(),
+            rr: AtomicUsize::new(0),
+            models: RwLock::new(ModelCache::default()),
+            refresh_lock: Mutex::new(()),
+            save_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
+            started_at: 0,
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            state.sync_local_auth().await;
+            let restored = state.account("u1").await.expect("account");
+            assert!(!restored.invalid, "invalid account should be recovered");
+            assert_eq!(restored.access_token, archived_at);
+            assert_eq!(
+                restored.refresh_token.as_deref(),
+                Some(archived_rt.as_str())
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_jwt(exp: i64) -> String {
+        use base64::Engine;
+        let head = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"u1","exp":{exp}}}"#));
+        format!("{head}.{body}.sig")
     }
 
     #[test]
