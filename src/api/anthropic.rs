@@ -173,26 +173,8 @@ async fn messages_impl(
     let text = resp.text().await.unwrap_or_default();
     let mut agg = crate::api::openai::ChatAggregate::default();
     if content_type.contains("text/event-stream") {
-        let mut upstream_error = None;
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(message) = crate::api::openai::stream_error_message(&v) {
-                    upstream_error = Some(message);
-                    break;
-                }
-                agg.apply(&v);
-            }
-        }
-        if let Some(message) = upstream_error {
-            return Err(ApiError::upstream(StatusCode::BAD_GATEWAY, message, None));
-        }
+        agg = crate::api::openai::aggregate_sse_text(&text)
+            .map_err(|message| ApiError::upstream(StatusCode::BAD_GATEWAY, message, None))?;
     } else if let Ok(v) = serde_json::from_str::<Value>(&text) {
         // Defensive: tolerate gateways that ignore `stream: true`.
         if v.get("choices").is_some() {
@@ -411,14 +393,17 @@ fn anthropic_stream_body(
                                     .and_then(|f| f.get("name"))
                                     .and_then(Value::as_str)
                                 {
-                                    pending.name.push_str(name);
+                                    crate::api::openai::append_tool_delta(&mut pending.name, name);
                                 }
                                 if let Some(args) = tc
                                     .get("function")
                                     .and_then(|f| f.get("arguments"))
                                     .and_then(Value::as_str)
                                 {
-                                    pending.arguments.push_str(args);
+                                    crate::api::openai::append_tool_delta(
+                                        &mut pending.arguments,
+                                        args,
+                                    );
                                 }
                             }
                         }
@@ -747,14 +732,35 @@ pub fn anthropic_to_openai(body: &Value) -> ApiResult<(Value, i64)> {
                     for b in arr {
                         match b.get("type").and_then(Value::as_str).unwrap_or("") {
                             "tool_result" => {
+                                // Emit the blocks in their original order. The
+                                // old code pushed every tool message first and
+                                // flushed the accumulated user text only after
+                                // the loop, so text between two tool results
+                                // moved behind both of them.
+                                flush_user_parts(&mut parts, &mut messages);
                                 let tool_id =
                                     b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                                let text = blocks_to_text(b.get("content").unwrap_or(&Value::Null));
+                                let inner = b.get("content").unwrap_or(&Value::Null);
+                                let text = blocks_to_text(inner);
                                 messages.push(json!({
                                     "role": "tool",
                                     "tool_call_id": tool_id,
                                     "content": text,
                                 }));
+                                // Images inside tool_result used to be dropped
+                                // by blocks_to_text, leaving the model blind to
+                                // screenshots. Tool messages cannot portably
+                                // carry images, so relay them as a following
+                                // user vision message.
+                                let images = content_image_parts(inner);
+                                if !images.is_empty() {
+                                    let mut image_parts = vec![json!({
+                                        "type": "text",
+                                        "text": format!("Images returned by tool call {tool_id}:"),
+                                    })];
+                                    image_parts.extend(images);
+                                    messages.push(json!({"role": "user", "content": image_parts}));
+                                }
                             }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(Value::as_str) {
@@ -771,21 +777,7 @@ pub fn anthropic_to_openai(body: &Value) -> ApiResult<(Value, i64)> {
                             _ => {}
                         }
                     }
-                    if !parts.is_empty() {
-                        let only_text = parts
-                            .iter()
-                            .all(|p| p.get("type").and_then(Value::as_str) == Some("text"));
-                        if only_text {
-                            let text = parts
-                                .iter()
-                                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            messages.push(json!({"role": "user", "content": text}));
-                        } else {
-                            messages.push(json!({"role": "user", "content": parts}));
-                        }
-                    }
+                    flush_user_parts(&mut parts, &mut messages);
                 } else {
                     messages.push(json!({"role": "user", "content": content}));
                 }
@@ -912,6 +904,25 @@ fn thinking_requested(body: &Value) -> bool {
 /// blocks. What matters is that it is non-empty: compatible clients (pi-ai
 /// among them) convert unsigned thinking into visible text on replay, which is
 /// exactly the long-session chain-of-thought leak this guard prevents.
+/// Build a client-visible message id from the upstream one.
+///
+/// Anthropic ids are expected to be opaque ASCII tokens; an upstream id that
+/// carries characters a strict client rejects (slashes, quotes, Unicode) is
+/// filtered down to the safe subset instead of being interpolated verbatim.
+fn anthropic_message_id(upstream: Option<&str>) -> String {
+    let cleaned: String = upstream
+        .unwrap_or("")
+        .replace("cmb-", "")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        format!("msg_{}", uuid::Uuid::new_v4().simple())
+    } else {
+        format!("msg_{cleaned}")
+    }
+}
+
 fn new_thinking_signature() -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -933,6 +944,46 @@ fn blocks_to_text(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+/// Append the accumulated text/image blocks as one chat `user` message.
+fn flush_user_parts(parts: &mut Vec<Value>, messages: &mut Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    let parts = std::mem::take(parts);
+    let only_text = parts
+        .iter()
+        .all(|p| p.get("type").and_then(Value::as_str) == Some("text"));
+    if only_text {
+        let text = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        messages.push(json!({"role": "user", "content": text}));
+    } else {
+        messages.push(json!({"role": "user", "content": parts}));
+    }
+}
+
+/// Collect every image block nested in an Anthropic tool_result content value,
+/// rewritten as OpenAI `image_url` parts.
+fn content_image_parts(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Array(items) => items.iter().flat_map(content_image_parts).collect(),
+        Value::Object(_) => {
+            if v.get("type").and_then(Value::as_str) == Some("image") {
+                return image_url(v)
+                    .map(|url| vec![json!({"type": "image_url", "image_url": {"url": url}})])
+                    .unwrap_or_default();
+            }
+            v.get("content")
+                .map(content_image_parts)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -992,7 +1043,7 @@ pub fn to_anthropic_response(
     let stop_reason = map_stop_reason(agg.finish_reason.as_deref(), agg.has_tool_calls());
     let usage = agg.usage.as_ref();
     json!({
-        "id": agg.id.clone().map(|i| format!("msg_{}", i.replace("cmb-", ""))).unwrap_or_else(|| format!("msg_{}", uuid::Uuid::new_v4().simple())),
+        "id": anthropic_message_id(agg.id.as_deref()),
         "type": "message",
         "role": "assistant",
         "model": model,
@@ -1069,13 +1120,67 @@ mod tests {
         });
         let (out, _) = anthropic_to_openai(&body).expect("convert");
         let messages = out["messages"].as_array().expect("messages");
-        assert_eq!(messages[0]["role"], "tool");
-        assert_eq!(messages[0]["content"], "result");
-        assert_eq!(messages[1]["role"], "user");
+        // Blocks keep their original order: the image block came first.
+        assert_eq!(messages[0]["role"], "user");
         assert_eq!(
-            messages[1]["content"][0]["image_url"]["url"],
+            messages[0]["content"][0]["image_url"]["url"],
             "data:image/png;base64,AAAA"
         );
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["content"], "result");
+    }
+
+    #[test]
+    fn interleaved_tool_results_and_text_keep_their_order() {
+        let body = json!({
+            "model": "auto",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "one"},
+                    {"type": "text", "text": "NOW_CONTINUE"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "two"}
+                ]
+            }]
+        });
+        let (out, _) = anthropic_to_openai(&body).expect("convert");
+        let messages = out["messages"].as_array().expect("messages");
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["tool", "user", "tool"]);
+        assert_eq!(messages[1]["content"], "NOW_CONTINUE");
+        assert_eq!(messages[2]["tool_call_id"], "t2");
+    }
+
+    #[test]
+    fn images_inside_tool_results_reach_the_model() {
+        let body = json!({
+            "model": "auto",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "text", "text": "screenshot:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                    ]
+                }]
+            }]
+        });
+        let (out, _) = anthropic_to_openai(&body).expect("convert");
+        let messages = out["messages"].as_array().expect("messages");
+        assert_eq!(messages[0]["role"], "tool");
+        assert_eq!(messages[0]["content"], "screenshot:");
+        assert_eq!(messages[1]["role"], "user");
+        let parts = messages[1]["content"].as_array().expect("parts");
+        assert!(parts
+            .iter()
+            .any(|p| p["image_url"]["url"] == "data:image/png;base64,AAAA"));
     }
 
     #[test]

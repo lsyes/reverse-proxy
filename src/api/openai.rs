@@ -222,26 +222,8 @@ async fn chat_impl(
     }
     let mut agg = ChatAggregate::default();
     if content_type.contains("text/event-stream") {
-        let mut upstream_error = None;
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(msg) = stream_error_message(&v) {
-                    upstream_error = Some(msg);
-                    break;
-                }
-                agg.apply(&v);
-            }
-        }
-        if let Some(message) = upstream_error {
-            return Err(ApiError::upstream(StatusCode::BAD_GATEWAY, message, None));
-        }
+        agg = aggregate_sse_text(&text)
+            .map_err(|message| ApiError::upstream(StatusCode::BAD_GATEWAY, message, None))?;
     } else if let Ok(v) = serde_json::from_str::<Value>(&text) {
         // Defensive: tolerate gateways that ignore `stream: true`.
         if v.get("choices").is_some() {
@@ -383,14 +365,44 @@ fn openai_stream_body(
                             upstream_finish = Some(fr.to_string());
                         }
                         let Some(delta) = delta else { continue };
-                        // Pass a structured call through untouched; only the
-                        // text form needs recovery.
+                        // Pass a structured call through, but keep scanning
+                        // `content` from the same frame: some upstreams emit
+                        // both a tool_calls array and DSML text in one delta,
+                        // and skipping the scan leaked the markup verbatim.
                         if delta
                             .get("tool_calls")
                             .and_then(Value::as_array)
                             .is_some_and(|a| !a.is_empty())
                         {
-                            yield Ok(Bytes::from(format!("data: {}\n\n", frame(&v, delta))));
+                            let content = delta
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let forwarded = match content {
+                                Some(_) => {
+                                    let mut cleaned = delta.clone();
+                                    if let Some(obj) = cleaned.as_object_mut() {
+                                        obj.remove("content");
+                                    }
+                                    cleaned
+                                }
+                                None => delta.clone(),
+                            };
+                            yield Ok(Bytes::from(format!(
+                                "data: {}\n\n",
+                                frame(&v, &forwarded)
+                            )));
+                            if let Some(content) = content.filter(|c| !c.is_empty()) {
+                                let (visible, calls) = scanner.push(&content);
+                                recovered.extend(calls);
+                                if !visible.is_empty() {
+                                    let f = json!({"content": visible});
+                                    yield Ok(Bytes::from(format!(
+                                        "data: {}\n\n",
+                                        frame(&v, &f)
+                                    )));
+                                }
+                            }
                             continue;
                         }
                         // Reasoning is ordinary streamed text and is forwarded;
@@ -496,6 +508,34 @@ pub fn stream_error_message(v: &Value) -> Option<String> {
     Some(err.to_string())
 }
 
+/// Fold a complete upstream SSE body into one aggregate response.
+///
+/// Uses the same incremental parser as the streaming path so multi-line
+/// `data:` frames, CRLF framing and split payloads are handled identically
+/// instead of being split line-by-line. Returns the upstream's error message
+/// on the first error frame.
+pub(crate) fn aggregate_sse_text(text: &str) -> Result<ChatAggregate, String> {
+    let mut parser = SseBuffer::new();
+    let mut frames = parser.push(text.as_bytes());
+    // Flush a final frame that the upstream did not terminate with a blank
+    // line. A trailing `\n\n` on a complete body simply yields no extra frame.
+    frames.extend(parser.push(b"\n\n"));
+    let mut agg = ChatAggregate::default();
+    for data in frames {
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if let Some(message) = stream_error_message(&v) {
+            return Err(message);
+        }
+        agg.apply(&v);
+    }
+    Ok(agg)
+}
+
 #[derive(Default)]
 pub struct ChatAggregate {
     pub id: Option<String>,
@@ -514,6 +554,32 @@ pub struct ToolCallAcc {
     pub id: Option<String>,
     pub name: String,
     pub arguments: String,
+}
+
+/// Merge one streamed tool-call fragment into its accumulated field.
+///
+/// OpenAI-style upstreams normally send incremental fragments, but some
+/// gateways and models repeat the *whole* name or argument JSON on every
+/// delta. Blind concatenation then turns `shell` into `shellshell` and `{}`
+/// into `{}{}`, which makes every tool call fail. Detect the cumulative and
+/// duplicate shapes and keep the longest version; genuine fragments (neither
+/// one is a prefix of the other) still concatenate.
+pub(crate) fn append_tool_delta(buf: &mut String, incoming: &str) {
+    if incoming.is_empty() {
+        return;
+    }
+    if buf.is_empty() {
+        buf.push_str(incoming);
+        return;
+    }
+    if incoming == buf.as_str() {
+        return;
+    }
+    if incoming.starts_with(buf.as_str()) {
+        *buf = incoming.to_string();
+        return;
+    }
+    buf.push_str(incoming);
 }
 
 impl ChatAggregate {
@@ -586,12 +652,10 @@ impl ChatAggregate {
                 }
                 if let Some(f) = tc.get("function") {
                     if let Some(n) = f.get("name").and_then(Value::as_str) {
-                        if !n.is_empty() {
-                            slot.name.push_str(n);
-                        }
+                        append_tool_delta(&mut slot.name, n);
                     }
                     if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                        slot.arguments.push_str(a);
+                        append_tool_delta(&mut slot.arguments, a);
                     }
                 }
             }
@@ -599,10 +663,10 @@ impl ChatAggregate {
         if let Some(f) = d.get("function_call") {
             let slot = self.tool_calls.entry(0).or_default();
             if let Some(n) = f.get("name").and_then(Value::as_str) {
-                slot.name.push_str(n);
+                append_tool_delta(&mut slot.name, n);
             }
             if let Some(a) = f.get("arguments").and_then(Value::as_str) {
-                slot.arguments.push_str(a);
+                append_tool_delta(&mut slot.arguments, a);
             }
         }
     }
@@ -692,7 +756,7 @@ impl ChatAggregate {
         json!({
             "id": self.id.unwrap_or_else(|| format!("chatcmpl-{}", uuid::Uuid::new_v4().simple())),
             "object": "chat.completion",
-            "created": self.created.unwrap_or_else(|| now_ms() / 1000),
+            "created": self.created.unwrap_or(now_ms() / 1000),
             "model": requested_model,
             "choices": [{
                 "index": 0,
@@ -777,6 +841,73 @@ mod tests {
         }));
         let out = agg.into_response("auto");
         assert!(out["choices"][0]["message"]["content"].is_null());
+    }
+
+    #[test]
+    fn repeated_full_tool_deltas_do_not_double() {
+        let mut agg = ChatAggregate::default();
+        for _ in 0..2 {
+            agg.apply(&json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call-1",
+                    "function": {"name": "shell", "arguments": "{}"}
+                }]}}]
+            }));
+        }
+        let out = agg.into_response("auto");
+        let call = &out["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "shell");
+        assert_eq!(call["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn cumulative_tool_deltas_replace_instead_of_append() {
+        let mut agg = ChatAggregate::default();
+        for (name, args) in [("sh", "{\"p\":"), ("shell", "{\"p\":1}")] {
+            agg.apply(&json!({
+                "choices": [{"delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"name": name, "arguments": args}
+                }]}}]
+            }));
+        }
+        let out = agg.into_response("auto");
+        let call = &out["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "shell");
+        assert_eq!(call["function"]["arguments"], "{\"p\":1}");
+    }
+
+    #[test]
+    fn genuine_tool_fragments_still_concatenate() {
+        let mut buf = String::new();
+        append_tool_delta(&mut buf, "{\"p\":");
+        append_tool_delta(&mut buf, "1}");
+        assert_eq!(buf, "{\"p\":1}");
+        let mut name = String::new();
+        append_tool_delta(&mut name, "get_");
+        append_tool_delta(&mut name, "weather");
+        assert_eq!(name, "get_weather");
+    }
+
+    #[test]
+    fn non_stream_sse_uses_the_frame_parser() {
+        // A multi-line data frame is one JSON payload split by the upstream;
+        // the old line-based reader parsed each line separately and dropped it.
+        let body =
+            "data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let agg = aggregate_sse_text(body).expect("parse");
+        assert_eq!(agg.content, "hi");
+    }
+
+    #[test]
+    fn non_stream_sse_surfaces_error_frames() {
+        let body = "data: {\"error\":{\"message\":\"boom\"}}\n\n";
+        let err = match aggregate_sse_text(body) {
+            Err(message) => message,
+            Ok(_) => panic!("expected an upstream error frame"),
+        };
+        assert_eq!(err, "boom");
     }
 
     #[test]

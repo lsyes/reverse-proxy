@@ -279,26 +279,8 @@ async fn response_impl(
     }
     let mut agg = ChatAggregate::default();
     if content_type.contains("text/event-stream") {
-        let mut upstream_error = None;
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if let Some(msg) = stream_error_message(&v) {
-                    upstream_error = Some(msg);
-                    break;
-                }
-                agg.apply(&v);
-            }
-        }
-        if let Some(message) = upstream_error {
-            return Err(ApiError::upstream(StatusCode::BAD_GATEWAY, message, None));
-        }
+        agg = crate::api::openai::aggregate_sse_text(&text)
+            .map_err(|message| ApiError::upstream(StatusCode::BAD_GATEWAY, message, None))?;
     } else if let Ok(v) = serde_json::from_str::<Value>(&text) {
         if v.get("choices").is_some() {
             agg.apply(&v);
@@ -391,6 +373,20 @@ fn contains_messages(haystack: &[Value], needle: &[Value]) -> bool {
         .any(|window| window == needle)
 }
 
+/// Length of the longest suffix of `history` that is a prefix of `current`.
+///
+/// Clients that keep a sliding window send only the tail of the transcript
+/// plus `previous_response_id`. The whole-history containment check fails
+/// there, and blindly prepending history duplicated the overlapping turns.
+/// Merging at this boundary prepends only what the client no longer has.
+fn suffix_prefix_overlap(history: &[Value], current: &[Value]) -> usize {
+    let max = history.len().min(current.len());
+    (1..=max)
+        .rev()
+        .find(|&k| history[history.len() - k..] == current[..k])
+        .unwrap_or(0)
+}
+
 /// Flatten `instructions` + `input[]` into chat `messages[]`.
 fn build_messages(obj: &Map<String, Value>, previous: Option<&str>) -> ApiResult<Vec<Value>> {
     let mut messages: Vec<Value> = Vec::new();
@@ -433,8 +429,9 @@ fn build_messages(obj: &Map<String, Value>, previous: Option<&str>) -> ApiResult
             // until the upstream truncates or the client compacts — the
             // classic long-session "gets dumber" shape.
             if !contains_messages(&messages[split..], &history) {
+                let overlap = suffix_prefix_overlap(&history, &messages[split..]);
                 let mut merged: Vec<Value> = messages[..split].to_vec();
-                merged.extend(history);
+                merged.extend(history[..history.len() - overlap].iter().cloned());
                 merged.extend(messages[split..].iter().cloned());
                 messages = merged;
             }
@@ -1882,6 +1879,30 @@ mod tests {
         });
         let messages = build_messages(body.as_object().unwrap(), Some(&id)).unwrap();
         assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[2]["content"], "second");
+    }
+
+    #[test]
+    fn sliding_window_input_with_previous_id_does_not_repeat_turns() {
+        let id = "resp_test_window".to_string();
+        save_history(
+            id.clone(),
+            vec![
+                json!({"role": "user", "content": "first"}),
+                json!({"role": "assistant", "content": "answer"}),
+                json!({"role": "user", "content": "second"}),
+            ],
+        );
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second"}]}
+            ]
+        });
+        let messages = build_messages(body.as_object().unwrap(), Some(&id)).unwrap();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[0]["content"], "first");
+        assert_eq!(messages[1]["content"], "answer");
         assert_eq!(messages[2]["content"], "second");
     }
 

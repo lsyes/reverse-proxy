@@ -255,7 +255,13 @@ fn parse_block(block: &str) -> Vec<TextToolCall> {
 
 /// Parse one `<invoke>` body: its `name` attribute and `<parameter>` children.
 fn parse_invoke(body: &str) -> Option<TextToolCall> {
-    let name = attr_value(body, "name")?;
+    // `name` belongs to the invoke start tag, before its closing `>`. Looking
+    // it up in the whole body would match the first `<parameter name="...">`
+    // when the invoke tag itself is missing `name`, fabricating a tool call
+    // named after a parameter.
+    let tag_end = body.find('>')?;
+    let header = &body[..tag_end];
+    let name = attr_value(header, "name")?;
     let name = name.trim().to_string();
     if name.is_empty() {
         return None;
@@ -265,7 +271,7 @@ fn parse_invoke(body: &str) -> Option<TextToolCall> {
     let close = close_delim();
     let param_open = format!("{open} parameter");
     let param_close = format!("{close} parameter>");
-    let mut from = 0;
+    let mut from = tag_end + 1;
     while let Some(rel) = body[from..].find(&param_open) {
         let start = from + rel;
         let tag_end = match body[start..].find('>') {
@@ -367,6 +373,16 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");
         assert_eq!(calls[0].arguments, json!({"path": "/etc/hostname"}));
+    }
+
+    #[test]
+    fn invoke_without_name_does_not_borrow_a_parameter_name() {
+        let raw = "<\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} calls>\n<\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} invoke>\n<\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} parameter name=\"path\" string=\"true\">/etc/hostname</\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} parameter>\n</\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} invoke>\n</\u{FF5C}\u{FF5C}DSML\u{FF5C}\u{FF5C} calls>";
+        let (_, calls) = scan_all(&[raw]);
+        assert!(
+            calls.is_empty(),
+            "missing invoke name must not manufacture a call: {calls:?}"
+        );
     }
 
     #[test]

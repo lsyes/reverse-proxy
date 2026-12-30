@@ -100,11 +100,38 @@ fn strip_replayed_reasoning(messages: &mut [Value]) -> usize {
                 touched = true;
             }
         }
+        // Compatible clients also replay the chain of thought as content
+        // parts (`{"type":"thinking",...}`) rather than a top-level field.
+        // Leaving them in the array sends the full reasoning upstream again,
+        // which is exactly what the top-level strip is meant to prevent.
+        if let Some(content) = obj.get_mut("content") {
+            if strip_reasoning_parts(content) {
+                touched = true;
+            }
+        }
         if touched {
             changed += 1;
         }
     }
     changed
+}
+
+/// Drop reasoning-shaped parts from an assistant `content` array.
+///
+/// Only well-known part types are removed; text, image and tool parts are
+/// untouched, and a non-array content is left exactly as it was.
+fn strip_reasoning_parts(content: &mut Value) -> bool {
+    let Value::Array(parts) = content else {
+        return false;
+    };
+    let before = parts.len();
+    parts.retain(|part| {
+        !matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("thinking" | "reasoning" | "reasoning_text" | "redacted_thinking")
+        )
+    });
+    parts.len() != before
 }
 
 /// Byte offset of the first ASCII-case-insensitive occurrence of `needle`.
@@ -340,6 +367,40 @@ mod tests {
         assert!(b["messages"][0].get("reasoning_details").is_none());
         assert_eq!(b["messages"][0]["content"], "the answer");
         assert_eq!(b["messages"][1]["content"], "next");
+    }
+
+    #[test]
+    fn replayed_reasoning_parts_are_not_sent_upstream() {
+        let mut b = body(json!([
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "secret", "signature": "abc"},
+                    {"type": "reasoning_text", "text": "also secret"},
+                    {"type": "redacted_thinking", "data": "sealed"},
+                    {"type": "text", "text": "visible answer"}
+                ]
+            },
+            { "role": "user", "content": "next" }
+        ]));
+        let r = sanitize_chat_body(&mut b);
+        assert_eq!(r.stripped_reasoning, 1);
+        let parts = b["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        assert_eq!(parts[0]["type"], json!("text"));
+        assert_eq!(parts[0]["text"], json!("visible answer"));
+    }
+
+    #[test]
+    fn reasoning_parts_in_user_content_are_left_alone() {
+        let mut b = body(json!([{
+            "role": "user",
+            "content": [{"type": "thinking", "thinking": "data from the user"}]
+        }]));
+        let before = b.clone();
+        let r = sanitize_chat_body(&mut b);
+        assert!(r.is_noop());
+        assert_eq!(b, before);
     }
 
     #[test]

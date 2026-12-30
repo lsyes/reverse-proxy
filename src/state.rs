@@ -368,11 +368,11 @@ impl AppState {
                     .or_else(|| claims.as_ref().and_then(|c| c.exp).map(normalize_epoch_ms));
                 let refresh_expires_at = r.refresh_expires_in.map(|s| now_ms() + s * 1000);
                 let mut store = self.store.write().await;
-                let Some(a) = store
-                    .accounts
-                    .iter_mut()
-                    .find(|a| a.id == acc.id || a.uid == acc.uid)
-                else {
+                // Match on the stable id only. Manually imported accounts can
+                // have an empty `uid`, and `uid` equality would then write the
+                // refreshed token to an unrelated account; the error branch
+                // below already uses `id` alone.
+                let Some(a) = store.accounts.iter_mut().find(|a| a.id == acc.id) else {
                     return Err(ApiError::new(
                         StatusCode::NOT_FOUND,
                         "not_found",
