@@ -6,6 +6,7 @@ import {
   formatRelative,
   percent,
 } from "../api";
+import { humanizeError } from "../errors";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -83,9 +84,13 @@ export default function Logs() {
       .filter((record) => (filter === "all" ? true : filter === "ok" ? record.ok : !record.ok))
       .filter((record) => {
         if (!needle) return true;
-        return [record.model, record.account_name, record.account_id, record.error || ""].some(
-          (value) => value.toLowerCase().includes(needle)
-        );
+        return [
+          record.model,
+          record.account_name,
+          record.account_id,
+          record.error || "",
+          record.error ? humanizeError(record.error) : "",
+        ].some((value) => value.toLowerCase().includes(needle));
       });
   }, [data, filter, query]);
 
@@ -304,8 +309,8 @@ export default function Logs() {
                     </td>
                     <td>
                       {record.error ? (
-                        <span className="error-cell" title={record.error}>
-                          {record.error}
+                        <span className="error-cell" title={humanizeError(record.error)}>
+                          {humanizeError(record.error)}
                         </span>
                       ) : (
                         <span className="muted-cell">—</span>
@@ -387,7 +392,7 @@ export default function Logs() {
                 <div className="detail-section-head">
                   <h3>错误信息</h3>
                 </div>
-                <pre className="error-detail">{selected.error}</pre>
+                <pre className="error-detail">{humanizeError(selected.error)}</pre>
               </section>
             ) : null}
           </div>

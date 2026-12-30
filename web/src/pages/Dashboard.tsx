@@ -8,6 +8,7 @@ import {
   percent,
   post,
 } from "../api";
+import { humanizeError } from "../errors";
 import { ActivityChart } from "../components/charts";
 import { Icon } from "../components/Icon";
 import {
@@ -406,6 +407,7 @@ export default function Dashboard({ info }: { info: Info }) {
                 const rate = account.stats.requests
                   ? (account.stats.successes / account.stats.requests) * 100
                   : 100;
+                const issue = account.last_error ? humanizeError(account.last_error) : "";
                 return (
                   <a className="account-mini" href="#/accounts" key={account.id}>
                     <span className={`mini-avatar status-${account.status}`}>
@@ -424,9 +426,9 @@ export default function Dashboard({ info }: { info: Info }) {
                     </span>
                     <span className="account-mini-meta">
                       <small>{formatRelative(account.last_used_at)}</small>
-                      {account.last_error ? (
-                        <span className="mini-error" title={account.last_error}>
-                          {account.last_error}
+                      {issue ? (
+                        <span className="mini-error" title={issue}>
+                          {issue}
                         </span>
                       ) : (
                         <span className="mini-ok">

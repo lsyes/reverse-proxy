@@ -1,3 +1,5 @@
+import { humanizeError } from "./errors";
+
 const TOKEN_KEY = "wb_proxy_admin_token";
 
 export function getToken(): string {
@@ -39,14 +41,15 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     data = text;
   }
   if (!res.ok) {
-    if (res.status === 401 && token) {
+    const errorType = data?.error?.type;
+    if (res.status === 401 && token && errorType === "authentication_error") {
       window.dispatchEvent(new CustomEvent("wb-unauthorized"));
     }
     const message =
       data?.error?.message ||
       data?.message ||
       (typeof data === "string" && data ? data : `请求失败（HTTP ${res.status}）`);
-    throw new ApiError(res.status, message);
+    throw new ApiError(res.status, humanizeError(message));
   }
   return data as T;
 }

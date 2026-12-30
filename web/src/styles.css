@@ -294,6 +294,56 @@ textarea:focus {
   margin-top: 14px;
 }
 
+.attention-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid #efd2d0;
+  border-radius: 16px;
+  background:
+    radial-gradient(300px 120px at 0% 0%, rgba(244, 181, 177, 0.16), transparent 72%),
+    linear-gradient(100deg, #fdf4f3 0%, #fef9f6 100%);
+}
+
+.attention-icon {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 10px;
+  background: #f7dedc;
+  color: #b44442;
+}
+
+.attention-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.attention-copy strong {
+  display: block;
+  color: #812f2e;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+}
+
+.attention-copy p {
+  max-width: 900px;
+  margin-top: 3px;
+  color: #994b48;
+  font-size: 10.8px;
+  line-height: 1.65;
+}
+
+.attention-banner > .btn {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
 .footer-spacer {
   flex: 1;
 }
@@ -3012,6 +3062,48 @@ tbody td:last-child {
   white-space: nowrap;
 }
 
+.account-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 13px;
+  border: 1px solid #efd2d0;
+  border-radius: 13px;
+  background: #fdf5f4;
+  color: #953a38;
+}
+
+.account-alert.is-blocking {
+  border-color: #e9c4c2;
+  background: linear-gradient(110deg, #fbf0ef 0%, #fef8f6 100%);
+}
+
+.account-alert-icon {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 9px;
+  background: #f6dcd9;
+  color: #b54442;
+}
+
+.account-alert strong {
+  display: block;
+  color: #812f2e;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.account-alert p {
+  margin-top: 3px;
+  color: #994b48;
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
 .detail-weight {
   display: flex;
   flex: 0 0 auto;
@@ -5457,6 +5549,15 @@ tbody td:last-child {
     padding: 17px;
   }
 
+  .attention-banner {
+    flex-wrap: wrap;
+    padding: 13px;
+  }
+
+  .attention-banner > .btn {
+    margin-left: 48px;
+  }
+
   .setup-actions {
     padding-left: 0;
   }
@@ -5757,6 +5858,11 @@ tbody td:last-child {
 
   .setup-banner {
     gap: 12px;
+  }
+
+  .attention-banner > .btn {
+    width: 100%;
+    margin-left: 0;
   }
 
   .setup-icon {

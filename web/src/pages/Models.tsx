@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, formatWindow } from "../api";
+import { humanizeError } from "../errors";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -25,19 +26,6 @@ function cleanTag(tag: string) {
     .trim();
 }
 
-function readableCatalogError(message: string) {
-  if (/<html|<!doctype/i.test(message)) {
-    const title =
-      message.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim() ||
-      message.match(/<h1[^>]*>([^<]*)<\/h1>/i)?.[1]?.trim();
-    return title
-      ? `模型目录刷新失败：上游返回「${title}」`
-      : "模型目录刷新失败：上游返回了无法解析的错误响应。";
-  }
-  const compact = message.replace(/\s+/g, " ").trim();
-  return compact.length > 320 ? `${compact.slice(0, 320)}…` : compact;
-}
-
 export default function Models() {
   const toast = useToast();
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -54,7 +42,7 @@ export default function Models() {
         `/admin/api/models${refresh ? "?refresh=1" : ""}`
       );
       setModels(result.models);
-      const nextError = result.error ? readableCatalogError(result.error) : "";
+      const nextError = result.error ? `模型目录刷新失败：${humanizeError(result.error)}` : "";
       setError(nextError);
       if (refresh) {
         if (result.error) toast.error(nextError);

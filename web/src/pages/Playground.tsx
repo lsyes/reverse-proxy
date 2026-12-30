@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, formatWindow, getToken } from "../api";
+import { humanizeError } from "../errors";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -185,13 +186,18 @@ export default function Playground() {
       if (!response.ok) {
         const raw = await response.text();
         let message = raw;
+        let errorType = "";
         try {
           const parsed = JSON.parse(raw);
           message = parsed?.error?.message || parsed?.message || raw;
+          errorType = parsed?.error?.type || "";
         } catch {
           /* Use the raw response body. */
         }
-        throw new Error(message || `请求失败（HTTP ${response.status}）`);
+        if (response.status === 401 && errorType === "authentication_error") {
+          window.dispatchEvent(new CustomEvent("wb-unauthorized"));
+        }
+        throw new Error(humanizeError(message || `请求失败（HTTP ${response.status}）`));
       }
 
       if (stream) {

@@ -10,6 +10,7 @@ import {
   patch,
   post,
 } from "../api";
+import { humanizeError, isRefreshTokenRevoked } from "../errors";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -106,6 +107,14 @@ function checkinText(account: Account) {
   }
   if (account.checkin_skip_reason) return "已跳过";
   return "待签到";
+}
+
+function accountIssue(account: Account): string {
+  const raw =
+    account.invalid && account.credits_error
+      ? account.credits_error
+      : account.last_error || account.credits_error || account.checkin_last_error;
+  return raw ? humanizeError(raw) : "";
 }
 
 export default function Accounts() {
@@ -312,6 +321,10 @@ export default function Accounts() {
   const activeCount = counts.active;
   const issues = counts.cooldown + counts.invalid;
   const refreshable = accounts.filter((account) => account.has_refresh_token).length;
+  const invalidAccounts = accounts.filter((account) => account.status === "invalid");
+  const hasRevokedToken = invalidAccounts.some((account) =>
+    isRefreshTokenRevoked(account.credits_error || account.last_error)
+  );
 
   const header = (
     <PageHeader
@@ -351,6 +364,25 @@ export default function Accounts() {
       {header}
 
       {error ? <ErrorBanner message={error} /> : null}
+
+      {invalidAccounts.length > 0 ? (
+        <section className="attention-banner" role="alert">
+          <span className="attention-icon">
+            <Icon name="circleAlert" size={20} />
+          </span>
+          <div className="attention-copy">
+            <strong>{invalidAccounts.length} 个账号需要重新授权</strong>
+            <p>
+              {hasRevokedToken
+                ? "WorkBuddy 刷新令牌已失效（refresh token revoked）。请重新登录 WorkBuddy 桌面端，再点击「导入本机账号」，或用新的令牌编辑账号。"
+                : "上游拒绝了账号访问令牌。请重新登录 WorkBuddy 桌面端，再点击「导入本机账号」，或用新的访问令牌编辑账号。"}
+            </p>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => setFilter("invalid")}>
+            只看失效账号
+          </Button>
+        </section>
+      ) : null}
 
       <div className="stat-strip">
         <div className="stat-strip-item">
@@ -455,6 +487,7 @@ export default function Accounts() {
         <div className="account-grid">
           {filtered.map((account) => {
             const rate = usageRate(account);
+            const issue = accountIssue(account);
             const expiring = (account.credits_groups || []).some((group) => group.expiry_level);
             const critical = (account.credits_groups || []).some(
               (group) => group.expiry_level === "critical"
@@ -520,10 +553,10 @@ export default function Accounts() {
                   </div>
                 </div>
 
-                {account.last_error ? (
-                  <div className="account-card-error" title={account.last_error}>
+                {issue ? (
+                  <div className="account-card-error" title={issue}>
                     <Icon name="warning" size={15} />
-                    <span>{account.last_error}</span>
+                    <span>{issue}</span>
                   </div>
                 ) : null}
 
@@ -622,6 +655,18 @@ export default function Accounts() {
                 <strong>{selected.weight}</strong>
               </span>
             </div>
+
+            {accountIssue(selected) && (selected.invalid || selected.last_error) ? (
+              <div className={`account-alert ${selected.invalid ? "is-blocking" : ""}`.trim()} role="alert">
+                <span className="account-alert-icon">
+                  <Icon name="circleAlert" size={19} />
+                </span>
+                <div>
+                  <strong>{selected.invalid ? "账号需要重新授权" : "最近一次调用异常"}</strong>
+                  <p>{accountIssue(selected)}</p>
+                </div>
+              </div>
+            ) : null}
 
             <section className="detail-section">
               <div className="detail-section-head">
@@ -775,8 +820,8 @@ export default function Accounts() {
                   </strong>
                 </div>
               </div>
-              {selected.credits_error ? (
-                <ErrorBanner message={selected.credits_error} />
+              {selected.credits_error && !selected.invalid ? (
+                <ErrorBanner message={humanizeError(selected.credits_error)} />
               ) : null}
               {(selected.credits_groups || []).length > 0 ? (
                 <div className="credit-groups">
@@ -849,7 +894,7 @@ export default function Accounts() {
                 <p className="detail-hint">跳过原因：{selected.checkin_skip_reason}</p>
               ) : null}
               {selected.checkin_last_error ? (
-                <ErrorBanner message={selected.checkin_last_error} />
+                <ErrorBanner message={humanizeError(selected.checkin_last_error)} />
               ) : null}
             </section>
 
