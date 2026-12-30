@@ -1,62 +1,143 @@
 import { useEffect, useState } from "react";
-import { api, del, formatRelative, post } from "../api";
-import { Badge, CopyButton, Empty, ErrorBox, Icon, Modal } from "../components";
+import { api, del, formatNumber, formatRelative, post } from "../api";
+import { Icon } from "../components/Icon";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  ConfirmDialog,
+  CopyButton,
+  EmptyState,
+  ErrorBanner,
+  Field,
+  Modal,
+  PageHeader,
+  Segmented,
+  Skeleton,
+  useToast,
+} from "../components/ui";
 import type { ApiKey } from "../types";
 
-export default function Keys({ notify }: { notify: (kind: "ok" | "err", message: string) => void }) {
+type SetupTab = "openai" | "anthropic";
+
+export default function Keys() {
+  const toast = useToast();
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [showAdd, setShowAdd] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
   const [created, setCreated] = useState<ApiKey | null>(null);
+  const [deleting, setDeleting] = useState<ApiKey | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [setupTab, setSetupTab] = useState<SetupTab>("openai");
 
   const load = async () => {
-    try {
-      const d = await api<{ keys: ApiKey[] }>("/admin/api/keys");
-      setKeys(d.keys);
-      setError("");
-    } catch (e: any) {
-      setError(e?.message || "加载失败");
-    } finally {
-      setLoading(false);
-    }
+    const result = await api<{ keys: ApiKey[] }>("/admin/api/keys");
+    setKeys(result.keys);
+    setError("");
   };
+
   useEffect(() => {
-    load();
+    let alive = true;
+    load()
+      .catch((cause) => {
+        if (alive) setError(cause instanceof Error ? cause.message : "加载密钥失败");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const create = async () => {
+    if (createBusy) return;
+    setCreateBusy(true);
     try {
-      const d = await post<{ key: ApiKey }>("/admin/api/keys", { name: name.trim() || undefined });
-      setCreated(d.key);
-      setShowAdd(false);
+      const result = await post<{ key: ApiKey }>("/admin/api/keys", {
+        name: name.trim() || undefined,
+      });
+      setCreated(result.key);
+      setCreateOpen(false);
       setName("");
-      notify("ok", "密钥已创建");
-      load();
-    } catch (e: any) {
-      notify("err", e?.message || "创建失败");
+      toast.success("密钥已创建");
+      await load();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "创建失败");
+    } finally {
+      setCreateBusy(false);
     }
   };
 
-  const remove = async (k: ApiKey) => {
-    if (!window.confirm(`确定删除密钥「${k.name}」？使用该密钥的客户端会立即失效。`)) return;
+  const remove = async () => {
+    if (!deleting) return;
+    setDeleteBusy(true);
     try {
-      await del(`/admin/api/keys/${k.id}`);
-      notify("ok", "密钥已删除");
-      load();
-    } catch (e: any) {
-      notify("err", e?.message || "删除失败");
+      await del(`/admin/api/keys/${deleting.id}`);
+      toast.success("密钥已删除");
+      setDeleting(null);
+      await load();
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "删除失败");
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
   const origin = window.location.origin;
+  const totalRequests = keys.reduce((sum, key) => sum + key.request_count, 0);
+  const enabled = keys.filter((key) => key.enabled).length;
+
+  const openaiCode = `export OPENAI_BASE_URL="${origin}/v1"
+export OPENAI_API_KEY="<管理令牌或新建密钥>"
+
+curl "${origin}/v1/chat/completions" \\
+  -H "Authorization: Bearer $OPENAI_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}]}'`;
+
+  const anthropicCode = `export ANTHROPIC_BASE_URL="${origin}"
+export ANTHROPIC_AUTH_TOKEN="<管理令牌或新建密钥>"
+export ANTHROPIC_MODEL="auto"
+
+# 支持 x-api-key、/v1/messages 与 /v1/messages/count_tokens`;
+
+  const header = (
+    <PageHeader
+      eyebrow="Client access"
+      title="接入密钥"
+      description="为外部客户端签发密钥，并查看兼容协议的接入方式。"
+      actions={
+        <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
+          新建密钥
+        </Button>
+      }
+    />
+  );
+
+  if (loading) {
+    return (
+      <>
+        {header}
+        <div className="card card-pad">
+          <Skeleton lines={5} />
+        </div>
+      </>
+    );
+  }
 
   return (
-    <div className="stack">
-      <div className="page-summary key-summary">
-        <div className="summary-item">
-          <span className="summary-icon">
+    <>
+      {header}
+
+      {error ? <ErrorBanner message={error} /> : null}
+
+      <div className="stat-strip">
+        <div className="stat-strip-item">
+          <span className="stat-strip-icon">
             <Icon name="keys" size={18} />
           </span>
           <span>
@@ -64,172 +145,238 @@ export default function Keys({ notify }: { notify: (kind: "ok" | "err", message:
             <strong>{keys.length}</strong>
           </span>
         </div>
-        <div className="summary-item">
-          <span className="summary-icon is-green">
+        <div className="stat-strip-item">
+          <span className="stat-strip-icon is-green">
             <Icon name="shield" size={18} />
           </span>
           <span>
             <small>启用中</small>
-            <strong>{keys.filter((k) => k.enabled).length}</strong>
+            <strong>{enabled}</strong>
           </span>
         </div>
-        <div className="summary-item">
-          <span className="summary-icon is-blue">
+        <div className="stat-strip-item">
+          <span className="stat-strip-icon is-blue">
             <Icon name="pulse" size={18} />
           </span>
           <span>
             <small>累计调用</small>
-            <strong>{keys.reduce((sum, k) => sum + k.request_count, 0)}</strong>
+            <strong>{formatNumber(totalRequests)}</strong>
           </span>
         </div>
-        <div className="summary-actions">
-          <button className="primary" onClick={() => setShowAdd(true)}>
-            <Icon name="plus" size={16} />
-            新建密钥
-          </button>
+        <div className="stat-strip-item">
+          <span className="stat-strip-icon is-amber">
+            <Icon name="server" size={18} />
+          </span>
+          <span>
+            <small>服务端点</small>
+            <strong className="stat-strip-endpoint">{origin}</strong>
+          </span>
         </div>
       </div>
 
-      <div className="card">
+      <section className="card keys-card">
         <div className="card-head">
           <div>
+            <span className="card-kicker">API keys</span>
             <h2>客户端密钥</h2>
-            <p className="muted">
-              其他 Agent 通过 <code>Authorization: Bearer &lt;key&gt;</code> 或{" "}
-              <code>x-api-key</code> 访问本代理。
+            <p>
+              客户端通过 <code>Authorization: Bearer &lt;key&gt;</code> 或{" "}
+              <code>x-api-key</code> 访问代理。
             </p>
           </div>
         </div>
-        {error && <ErrorBox message={error} />}
-        {loading ? (
-          <div className="skeleton-card">加载密钥…</div>
-        ) : keys.length === 0 ? (
-          <Empty title="还没有密钥" hint="创建一个密钥后即可接入其他 Agent" />
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>密钥</th>
-                  <th>状态</th>
-                  <th>调用次数</th>
-                  <th>最近使用</th>
-                  <th className="right">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {keys.map((k) => (
-                  <tr key={k.id}>
-                    <td className="cell-title">{k.name}</td>
-                    <td>
-                      <div className="key-cell">
-                        <code>{k.key}</code>
-                        <CopyButton text={k.key} />
-                      </div>
-                    </td>
-                    <td>{k.enabled ? <Badge tone="green">启用</Badge> : <Badge tone="neutral">停用</Badge>}</td>
-                    <td className="mono small">{k.request_count}</td>
-                    <td className="small">{formatRelative(k.last_used_at)}</td>
-                    <td className="right">
-                      <button className="icon-btn danger" onClick={() => remove(k)} title="删除">
-                        <Icon name="trash" size={16} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
 
-      <div className="two-col">
-        <div className="card">
-          <div className="card-head">
-            <div>
-              <h2>OpenAI 兼容接入</h2>
-              <p className="muted">适用于 Cline、Continue、OpenAI SDK、LangChain 等。</p>
-            </div>
-          </div>
-          <div className="code-block">
-            <div className="code-line c-muted"># Base URL</div>
-            <div className="code-line mono">{origin}/v1</div>
-            <div className="code-line c-muted" style={{ marginTop: 10 }}>
-              # curl
-            </div>
-            <pre className="code-pre">{`curl ${origin}/v1/chat/completions \\
-  -H "Authorization: Bearer $WB_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}'`}</pre>
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-head">
-            <div>
-              <h2>Anthropic 兼容接入</h2>
-              <p className="muted">
-                适用于 Claude Code、Anthropic SDK 等，支持 <code>x-api-key</code> 与{" "}
-                <code>/v1/messages/count_tokens</code>。
-              </p>
-            </div>
-          </div>
-          <div className="code-block">
-            <div className="code-line c-muted"># 环境变量</div>
-            <pre className="code-pre">{`ANTHROPIC_BASE_URL=${origin}
-ANTHROPIC_AUTH_TOKEN=sk-wb-...
-ANTHROPIC_MODEL=deepseek-v4.1-flash`}</pre>
-          </div>
-        </div>
-      </div>
-
-      <Modal
-        title="新建客户端密钥"
-        open={showAdd}
-        onClose={() => setShowAdd(false)}
-        footer={
-          <>
-            <button className="ghost" onClick={() => setShowAdd(false)}>
-              取消
-            </button>
-            <button className="primary" onClick={create}>
-              创建
-            </button>
-          </>
-        }
-      >
-        <label className="field">
-          <span>名称</span>
-          <input
-            autoFocus
-            value={name}
-            placeholder="例如：claude-code / my-agent"
-            onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && create()}
+        {keys.length === 0 ? (
+          <EmptyState
+            icon="keys"
+            title="还没有密钥"
+            description="创建一个密钥后，即可让 Cline、Claude Code 或其他 Agent 通过本代理调用模型。"
+            action={
+              <Button variant="primary" icon="plus" onClick={() => setCreateOpen(true)}>
+                新建密钥
+              </Button>
+            }
           />
-        </label>
+        ) : (
+          <div className="key-list">
+            {keys.map((key) => (
+              <div className="key-row" key={key.id}>
+                <span className="key-mark">
+                  <Icon name="keys" size={19} />
+                </span>
+                <div className="key-main">
+                  <div className="key-title">
+                    <h3>{key.name}</h3>
+                    {key.enabled ? (
+                      <Badge tone="green" dot>
+                        启用
+                      </Badge>
+                    ) : (
+                      <Badge tone="neutral">停用</Badge>
+                    )}
+                  </div>
+                  <code className="key-value" title={key.key}>
+                    {key.key}
+                  </code>
+                  <div className="key-meta">
+                    <span>创建于 {formatRelative(key.created_at)}</span>
+                    <span>最近使用 {formatRelative(key.last_used_at)}</span>
+                  </div>
+                </div>
+                <div className="key-usage">
+                  <small>累计调用</small>
+                  <strong>{formatNumber(key.request_count)}</strong>
+                </div>
+                <div className="key-actions">
+                  <CopyButton text={key.key} label="复制" />
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon="trash"
+                    onClick={() => setDeleting(key)}
+                    aria-label={`删除密钥 ${key.name}`}
+                  >
+                    删除
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section className="card setup-card">
+        <div className="setup-head">
+          <div>
+            <span className="card-kicker">Quick start</span>
+            <h2>接入指南</h2>
+            <p>选择客户端协议，复制环境变量或请求示例。密钥可使用新建的客户端密钥，也可直接使用管理令牌。</p>
+          </div>
+          <Segmented
+            items={[
+              { value: "openai", label: "OpenAI 兼容" },
+              { value: "anthropic", label: "Anthropic 兼容" },
+            ]}
+            value={setupTab}
+            onChange={setSetupTab}
+            label="选择接入协议"
+          />
+        </div>
+
+        {setupTab === "openai" ? (
+          <div className="setup-body">
+            <div className="setup-protocol">
+              <span className="setup-protocol-icon">
+                <Icon name="terminal" size={20} />
+              </span>
+              <div>
+                <h3>OpenAI 兼容接入</h3>
+                <p>
+                  适用于 Cline、Continue、OpenAI SDK、LangChain 等。支持{" "}
+                  <code>/v1/chat/completions</code>、<code>/v1/models</code> 与 Responses API。
+                </p>
+              </div>
+            </div>
+            <CodeBlock code={openaiCode} label="shell · OpenAI" copyLabel="复制配置" />
+          </div>
+        ) : (
+          <div className="setup-body">
+            <div className="setup-protocol">
+              <span className="setup-protocol-icon">
+                <Icon name="code" size={20} />
+              </span>
+              <div>
+                <h3>Anthropic 兼容接入</h3>
+                <p>
+                  适用于 Claude Code、Anthropic SDK 等。支持 <code>x-api-key</code>，以及{" "}
+                  <code>/v1/messages/count_tokens</code>。
+                </p>
+              </div>
+            </div>
+            <CodeBlock code={anthropicCode} label="shell · Anthropic" copyLabel="复制配置" />
+          </div>
+        )}
+      </section>
+
+      <Modal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="新建客户端密钥"
+        description="为不同客户端使用独立密钥，便于区分调用来源。"
+        size="sm"
+        footer={
+          <>
+            <Button onClick={() => setCreateOpen(false)} disabled={createBusy}>
+              取消
+            </Button>
+            <Button variant="primary" loading={createBusy} onClick={create}>
+              创建密钥
+            </Button>
+          </>
+        }
+      >
+        <Field label="名称" hint="例如 claude-code、my-agent，便于之后识别。">
+          <input
+            value={name}
+            data-autofocus
+            placeholder="例如：claude-code"
+            onChange={(event) => setName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void create();
+            }}
+          />
+        </Field>
       </Modal>
 
       <Modal
-        title="密钥已创建"
-        open={!!created}
+        open={Boolean(created)}
         onClose={() => setCreated(null)}
+        title="密钥已创建"
+        description="可以立即复制，稍后也可以在列表中重新查看。"
+        size="sm"
         footer={
-          <button className="primary" onClick={() => setCreated(null)}>
-            完成
-          </button>
+          <>
+            <Button variant="primary" onClick={() => setCreated(null)}>
+              完成
+            </Button>
+          </>
         }
       >
-        {created && (
-          <>
-            <p className="muted">请立即复制保存。该密钥后续仍可在列表中查看。</p>
-            <div className="key-reveal">
-              <code>{created.key}</code>
-              <CopyButton text={created.key} />
+        {created ? (
+          <div className="key-reveal">
+            <div className="key-reveal-head">
+              <span className="key-mark">
+                <Icon name="shield" size={20} />
+              </span>
+              <span>
+                <strong>{created.name}</strong>
+                <small>客户端密钥</small>
+              </span>
             </div>
-          </>
-        )}
+            <div className="key-reveal-value">
+              <code>{created.key}</code>
+              <CopyButton text={created.key} label="复制密钥" />
+            </div>
+            <p className="key-reveal-note">
+              把密钥放入客户端的 <code>Authorization</code> 或 <code>x-api-key</code> 请求头即可开始调用。
+            </p>
+          </div>
+        ) : null}
       </Modal>
-    </div>
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        onClose={() => setDeleting(null)}
+        title="删除密钥"
+        description={
+          deleting
+            ? `确定删除密钥「${deleting.name}」？使用该密钥的客户端会立即失去访问权限，此操作不可撤销。`
+            : ""
+        }
+        confirmLabel="删除密钥"
+        busy={deleteBusy}
+        onConfirm={remove}
+      />
+    </>
   );
 }

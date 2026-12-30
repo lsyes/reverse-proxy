@@ -71,9 +71,11 @@ export interface CheckinSummary {
     status: string;
     eligible: boolean;
     today_checked_in: boolean;
+    checked_in?: boolean | null;
     credit: number | null;
     streak_days: number | null;
     last_at: number | null;
+    last_date?: string | null;
     error: string | null;
     skip_reason: string | null;
   }>;
@@ -87,11 +89,14 @@ export interface CreditsSummary {
   accounts: Array<{
     id: string;
     name: string;
+    status?: string;
     left: string | null;
     total: string | null;
     used: string | null;
     edition: string | null;
     unlimited: boolean;
+    refresh_at?: number | null;
+    expire_at?: number | null;
     checked_at: number | null;
     error: string | null;
     stale: boolean;
@@ -204,5 +209,5 @@ export interface Info {
   upstream: string;
   started_at: number;
   now: number;
-  endpoints: { openai: string[]; anthropic: string[] };
+  endpoints: { openai: string[]; anthropic: string[]; responses?: string[] };
 }

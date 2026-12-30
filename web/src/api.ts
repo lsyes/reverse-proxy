@@ -13,6 +13,7 @@ export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
   }
 }
@@ -20,12 +21,13 @@ export class ApiError extends Error {
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
+    Accept: "application/json",
     ...(init.body ? { "Content-Type": "application/json" } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
   if (init.headers) {
-    for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-      headers[k] = v;
+    for (const [key, value] of Object.entries(init.headers as Record<string, string>)) {
+      headers[key] = value;
     }
   }
   const res = await fetch(path, { ...init, headers });
@@ -37,13 +39,13 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     data = text;
   }
   if (!res.ok) {
-    if (res.status === 401) {
+    if (res.status === 401 && token) {
       window.dispatchEvent(new CustomEvent("wb-unauthorized"));
     }
     const message =
       data?.error?.message ||
       data?.message ||
-      (typeof data === "string" ? data : `HTTP ${res.status}`);
+      (typeof data === "string" && data ? data : `请求失败（HTTP ${res.status}）`);
     throw new ApiError(res.status, message);
   }
   return data as T;
@@ -68,26 +70,31 @@ export function del<T>(path: string): Promise<T> {
   return api<T>(path, { method: "DELETE" });
 }
 
-export function formatTime(ms: number | null | undefined): string {
-  if (!ms) return "-";
-  const d = new Date(ms);
-  return d.toLocaleString("zh-CN", {
+export function formatDateTime(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    second: "2-digit",
   });
 }
 
 export function formatRelative(ms: number | null | undefined): string {
-  if (!ms) return "-";
+  if (!ms) return "—";
   const diff = Date.now() - ms;
   if (diff < 0) {
     const mins = Math.ceil(-diff / 60000);
+    if (mins < 1) return "即将";
     if (mins < 60) return `${mins} 分钟后`;
-    return `${Math.ceil(mins / 60)} 小时后`;
+    const hours = Math.ceil(mins / 60);
+    if (hours < 24) return `${hours} 小时后`;
+    return `${Math.ceil(hours / 24)} 天后`;
   }
   const sec = Math.floor(diff / 1000);
+  if (sec < 10) return "刚刚";
   if (sec < 60) return `${sec} 秒前`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min} 分钟前`;
@@ -97,17 +104,50 @@ export function formatRelative(ms: number | null | undefined): string {
 }
 
 export function formatNumber(n: number | null | undefined): string {
-  if (n === null || n === undefined) return "-";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(n);
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  if (Math.abs(n) >= 1_000_000) return `${trimZero((n / 1_000_000).toFixed(1))}M`;
+  if (Math.abs(n) >= 1_000) return `${trimZero((n / 1_000).toFixed(1))}K`;
+  return String(Math.round(n));
+}
+
+export function formatCredit(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  if (Math.abs(n) >= 1_000_000) return `${trimZero((n / 1_000_000).toFixed(2))}M`;
+  if (Math.abs(n) >= 10_000) return `${trimZero((n / 1_000).toFixed(1))}K`;
+  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
+
+export function formatWindow(tokens: number | null | undefined): string {
+  if (!tokens) return "—";
+  if (tokens >= 1_000_000) return `${trimZero((tokens / 1_000_000).toFixed(1))}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
 }
 
 export function duration(ms: number | null | undefined): string {
-  if (!ms) return "-";
-  const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec} 秒`;
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分 ${sec % 60} 秒`;
-  return `${Math.floor(min / 60)} 小时 ${min % 60} 分`;
+  if (ms === null || ms === undefined) return "—";
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${mins} 分`;
+  if (mins > 0) return `${mins} 分 ${totalSeconds % 60} 秒`;
+  return `${totalSeconds} 秒`;
+}
+
+export function percent(value: number, digits = 1): string {
+  if (!Number.isFinite(value)) return "—";
+  return `${value.toFixed(digits)}%`;
+}
+
+export function initialOf(name: string): string {
+  const trimmed = (name || "W").trim();
+  return trimmed.slice(0, 1).toUpperCase();
+}
+
+function trimZero(value: string): string {
+  return value.replace(/\.0$/, "");
 }

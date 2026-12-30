@@ -1,152 +1,254 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, formatNumber, formatRelative } from "../api";
-import { Badge, Empty, ErrorBox, Icon, Stat } from "../components";
-import type { LogsResponse } from "../types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  api,
+  formatDateTime,
+  formatNumber,
+  formatRelative,
+  percent,
+} from "../api";
+import { Icon } from "../components/Icon";
+import {
+  Badge,
+  Button,
+  Drawer,
+  EmptyState,
+  ErrorBanner,
+  IconButton,
+  MetricCard,
+  PageHeader,
+  ProgressBar,
+  SearchInput,
+  Segmented,
+  Skeleton,
+  Switch,
+  useToast,
+} from "../components/ui";
+import { usePolling } from "../hooks";
+import type { LogsResponse, RequestRecord } from "../types";
 
 type Filter = "all" | "ok" | "failed";
 
-export default function Logs({ notify }: { notify: (kind: "ok" | "err", message: string) => void }) {
+export default function Logs() {
+  const toast = useToast();
   const [data, setData] = useState<LogsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-  const [q, setQ] = useState("");
+  const [query, setQuery] = useState("");
   const [auto, setAuto] = useState(true);
+  const [selected, setSelected] = useState<RequestRecord | null>(null);
 
-  const load = async (quiet = false) => {
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) setRefreshing(true);
     try {
-      const d = await api<LogsResponse>("/admin/api/logs");
-      setData(d);
+      const result = await api<LogsResponse>("/admin/api/logs");
+      setData(result);
       setError("");
-    } catch (e: any) {
-      if (!quiet) setError(e?.message || "加载失败");
+    } catch (cause) {
+      if (!quiet) setError(cause instanceof Error ? cause.message : "加载日志失败");
+      throw cause;
+    } finally {
+      if (!quiet) setRefreshing(false);
     }
-  };
-
-  useEffect(() => {
-    load();
   }, []);
 
   useEffect(() => {
-    if (!auto) return;
-    const t = window.setInterval(() => load(true), 5000);
-    return () => window.clearInterval(t);
-  }, [auto]);
+    let alive = true;
+    load()
+      .catch((cause) => {
+        if (alive) setError(cause instanceof Error ? cause.message : "加载日志失败");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [load]);
+
+  usePolling(
+    () =>
+      load(true).catch(() => {
+        /* keep the last snapshot when a poll fails */
+      }),
+    5000,
+    auto
+  );
 
   const rows = useMemo(() => {
-    const needle = q.trim().toLowerCase();
+    const needle = query.trim().toLowerCase();
     return [...(data?.recent ?? [])]
       .reverse()
-      .filter((r) => (filter === "all" ? true : filter === "ok" ? r.ok : !r.ok))
-      .filter(
-        (r) =>
-          !needle ||
-          r.model.toLowerCase().includes(needle) ||
-          r.account_name.toLowerCase().includes(needle) ||
-          (r.error || "").toLowerCase().includes(needle)
-      );
-  }, [data, filter, q]);
+      .filter((record) => (filter === "all" ? true : filter === "ok" ? record.ok : !record.ok))
+      .filter((record) => {
+        if (!needle) return true;
+        return [record.model, record.account_name, record.account_id, record.error || ""].some(
+          (value) => value.toLowerCase().includes(needle)
+        );
+      });
+  }, [data, filter, query]);
 
   const totals = data?.totals;
-  const rate = totals && totals.requests ? (totals.successes / totals.requests) * 100 : 0;
-  const avg = totals && totals.requests ? totals.total_latency_ms / totals.requests : 0;
-  const counts = useMemo(() => {
-    const recent = data?.recent ?? [];
-    return {
-      all: recent.length,
-      ok: recent.filter((r) => r.ok).length,
-      failed: recent.filter((r) => !r.ok).length,
-    };
-  }, [data]);
+  const hasRequests = Boolean(totals?.requests);
+  const successRate = totals?.requests ? (totals.successes / totals.requests) * 100 : 0;
+  const rateTone = !hasRequests ? "default" : successRate >= 99 ? "green" : successRate >= 95 ? "amber" : "red";
+  const average = totals?.requests ? totals.total_latency_ms / totals.requests : 0;
+  const recent = data?.recent ?? [];
+  const counts = {
+    all: recent.length,
+    ok: recent.filter((record) => record.ok).length,
+    failed: recent.filter((record) => !record.ok).length,
+  };
+
+  const header = (
+    <PageHeader
+      eyebrow="Observability"
+      title="调用日志"
+      description="查看最近的请求表现，快速定位延迟、错误与账号切换。"
+      actions={
+        <>
+          <Switch compact checked={auto} onChange={setAuto} label="自动刷新" />
+          <Button
+            variant="ghost"
+            icon="refresh"
+            loading={refreshing}
+            onClick={() => {
+              void load()
+                .then(() => toast.success("日志已刷新"))
+                .catch(() => undefined);
+            }}
+          >
+            刷新
+          </Button>
+        </>
+      }
+    />
+  );
+
+  if (loading) {
+    return (
+      <>
+        {header}
+        <div className="metric-grid">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <div className="metric-card" key={index}>
+              <Skeleton lines={3} />
+            </div>
+          ))}
+        </div>
+        <div className="card card-pad">
+          <Skeleton lines={7} />
+        </div>
+      </>
+    );
+  }
 
   return (
-    <div className="stack">
-      <div className="logs-head">
-        <div>
-          <div className="eyebrow">OBSERVABILITY</div>
-          <h2>请求表现一目了然</h2>
-          <p className="muted">汇总最近 100 条请求，用于快速定位延迟、失败与账号切换。</p>
-        </div>
-        <span className={`live-badge ${auto ? "is-active" : ""}`}>
-          <span className="live-dot" />
-          {auto ? "自动刷新中" : "自动刷新已暂停"}
-        </span>
-      </div>
+    <>
+      {header}
 
-      <div className="stats-grid">
-        <Stat
+      <div className="metric-grid">
+        <MetricCard
           label="总请求"
           value={formatNumber(totals?.requests ?? 0)}
-          sub="自上次清空统计以来"
+          note="自服务启动以来"
           icon="pulse"
         />
-        <Stat
+        <MetricCard
           label="成功率"
-          value={`${rate.toFixed(1)}%`}
-          tone={rate >= 99 ? "tone-green" : rate >= 95 ? "tone-amber" : "tone-red"}
-          sub={`失败 ${formatNumber(totals?.failures ?? 0)} 次`}
+          value={hasRequests ? percent(successRate) : "—"}
+          tone={rateTone}
+          note={hasRequests ? `失败 ${formatNumber(totals?.failures ?? 0)} 次` : "暂无调用记录"}
           icon="shield"
-        />
-        <Stat
+        >
+          <ProgressBar
+            value={successRate}
+            tone={rateTone === "default" ? "blue" : rateTone}
+          />
+        </MetricCard>
+        <MetricCard
           label="Token 消耗"
           value={formatNumber((totals?.prompt_tokens ?? 0) + (totals?.completion_tokens ?? 0))}
-          sub={`输入 ${formatNumber(totals?.prompt_tokens ?? 0)} · 输出 ${formatNumber(
+          note={`输入 ${formatNumber(totals?.prompt_tokens ?? 0)} · 输出 ${formatNumber(
             totals?.completion_tokens ?? 0
           )}`}
           icon="trend"
         />
-        <Stat label="平均延迟" value={`${avg.toFixed(0)} ms`} sub="含上游排队时间" icon="clock" />
+        <MetricCard
+          label="平均延迟"
+          value={`${Math.round(average)} ms`}
+          note="包含上游排队时间"
+          icon="timer"
+        />
       </div>
 
-      <div className="card">
+      {error ? <ErrorBanner message={error} /> : null}
+
+      <section className="card logs-card">
         <div className="card-head">
           <div>
-            <h2>调用日志</h2>
-            <p className="muted">保留最近 100 条请求，并随状态文件持久化。</p>
+            <span className="card-kicker">Request stream</span>
+            <h2>请求记录</h2>
+            <p>保留最近 100 条请求，并随状态文件持久化。</p>
           </div>
-          <div className="row-actions">
-            <div className="search">
-              <Icon name="search" size={16} />
-              <input value={q} placeholder="搜索模型 / 账号 / 错误" onChange={(e) => setQ(e.target.value)} />
-            </div>
-            <label className="checkline">
-              <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
-              自动刷新
-            </label>
-            <button
-              className="ghost"
-              onClick={() => {
-                load();
-                notify("ok", "日志已刷新");
-              }}
-            >
-              <Icon name="refresh" size={16} />
-              刷新
-            </button>
-          </div>
+          <Badge tone={auto ? "green" : "neutral"} dot>
+            {auto ? "实时更新" : "已暂停"}
+          </Badge>
         </div>
 
-        <div className="filter-row">
-          {(
-            [
-              ["all", `全部 ${counts.all}`],
-              ["ok", `成功 ${counts.ok}`],
-              ["failed", `失败 ${counts.failed}`],
-            ] as Array<[Filter, string]>
-          ).map(([value, label]) => (
-            <button
-              key={value}
-              className={`chip ${filter === value ? "chip-active" : ""}`}
-              onClick={() => setFilter(value)}
-            >
-              {label}
-            </button>
-          ))}
-          <span className="muted small">当前显示 {rows.length} 条</span>
+        <div className="list-toolbar logs-toolbar">
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索模型、账号或错误…"
+            label="搜索调用日志"
+          />
+          <Segmented
+            items={[
+              { value: "all", label: "全部", count: counts.all },
+              { value: "ok", label: "成功", count: counts.ok },
+              { value: "failed", label: "失败", count: counts.failed },
+            ]}
+            value={filter}
+            onChange={setFilter}
+            label="按结果筛选日志"
+          />
+          <span className="toolbar-count">
+            显示 {rows.length} / {counts.all}
+          </span>
         </div>
 
-        {error && <ErrorBox message={error} />}
-        {rows.length === 0 ? (
-          <Empty title="没有匹配的请求" hint="调整筛选条件，或通过 /v1 接口发起一次调用" />
+        {counts.all === 0 ? (
+          <EmptyState
+            icon="logs"
+            title="还没有调用记录"
+            description="通过 /v1 接口发起一次请求，日志会出现在这里；也可以打开调试台直接测试。"
+            action={
+              <a className="btn btn-secondary btn-sm" href="#/playground">
+                <Icon name="playground" size={15} />
+                <span>打开调试台</span>
+              </a>
+            }
+          />
+        ) : rows.length === 0 ? (
+          <EmptyState
+            compact
+            icon="search"
+            title="没有匹配的请求"
+            description="调整搜索词或结果筛选后再试。"
+            action={
+              <Button
+                size="sm"
+                onClick={() => {
+                  setQuery("");
+                  setFilter("all");
+                }}
+              >
+                清空筛选
+              </Button>
+            }
+          />
         ) : (
           <div className="table-wrap">
             <table className="logs-table">
@@ -157,36 +259,64 @@ export default function Logs({ notify }: { notify: (kind: "ok" | "err", message:
                   <th>账号</th>
                   <th>方式</th>
                   <th>Token</th>
-                  <th className="right">耗时</th>
+                  <th className="align-right">耗时</th>
                   <th>状态</th>
                   <th>错误</th>
+                  <th className="align-right">详情</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r, i) => (
-                  <tr key={`${r.at}-${i}`}>
+                {rows.map((record, index) => (
+                  <tr key={`${record.at}-${index}`}>
                     <td>
-                      <div className="small">{formatRelative(r.at)}</div>
-                      <div className="tiny muted mono">{new Date(r.at).toLocaleTimeString("zh-CN")}</div>
-                    </td>
-                    <td className="mono small">{r.model}</td>
-                    <td className="small">{r.account_name || <span className="muted">-</span>}</td>
-                    <td>{r.stream ? <Badge tone="blue">stream</Badge> : <Badge tone="neutral">block</Badge>}</td>
-                    <td className="mono small">
-                      {formatNumber(r.prompt_tokens)} / {formatNumber(r.completion_tokens)}
-                    </td>
-                    <td className="right mono small">{r.latency_ms} ms</td>
-                    <td>
-                      {r.ok ? <Badge tone="green">成功</Badge> : <Badge tone="red">{r.status || "ERR"}</Badge>}
+                      <div className="cell-strong">{formatRelative(record.at)}</div>
+                      <div className="cell-sub mono">
+                        {new Date(record.at).toLocaleTimeString("zh-CN")}
+                      </div>
                     </td>
                     <td>
-                      {r.error ? (
-                        <span className="cell-error" title={r.error}>
-                          {r.error}
+                      <code className="cell-code">{record.model}</code>
+                    </td>
+                    <td>
+                      {record.account_name || <span className="muted-cell">—</span>}
+                    </td>
+                    <td>
+                      {record.stream ? (
+                        <Badge tone="blue">stream</Badge>
+                      ) : (
+                        <Badge tone="neutral">block</Badge>
+                      )}
+                    </td>
+                    <td className="mono-cell">
+                      {formatNumber(record.prompt_tokens)} / {formatNumber(record.completion_tokens)}
+                    </td>
+                    <td className="align-right mono-cell">{record.latency_ms} ms</td>
+                    <td>
+                      {record.ok ? (
+                        <Badge tone="green" dot>
+                          成功
+                        </Badge>
+                      ) : (
+                        <Badge tone="red" dot>
+                          {record.status || "ERR"}
+                        </Badge>
+                      )}
+                    </td>
+                    <td>
+                      {record.error ? (
+                        <span className="error-cell" title={record.error}>
+                          {record.error}
                         </span>
                       ) : (
-                        <span className="muted">-</span>
+                        <span className="muted-cell">—</span>
                       )}
+                    </td>
+                    <td className="align-right">
+                      <IconButton
+                        icon="chevronRight"
+                        label="查看请求详情"
+                        onClick={() => setSelected(record)}
+                      />
                     </td>
                   </tr>
                 ))}
@@ -194,7 +324,75 @@ export default function Logs({ notify }: { notify: (kind: "ok" | "err", message:
             </table>
           </div>
         )}
-      </div>
-    </div>
+      </section>
+
+      <Drawer
+        open={Boolean(selected)}
+        onClose={() => setSelected(null)}
+        title="请求详情"
+        description={selected ? formatDateTime(selected.at) : undefined}
+        size="md"
+      >
+        {selected ? (
+          <div className="request-detail">
+            <div className={`request-result ${selected.ok ? "is-ok" : "is-failed"}`}>
+              <span className="request-result-icon">
+                <Icon name={selected.ok ? "circleCheck" : "circleAlert"} size={22} />
+              </span>
+              <div>
+                <strong>{selected.ok ? "请求成功" : "请求失败"}</strong>
+                <span>
+                  状态码 {selected.status || "—"} · 耗时 {selected.latency_ms} ms
+                </span>
+              </div>
+            </div>
+
+            <dl className="detail-grid">
+              <div>
+                <dt>请求时间</dt>
+                <dd>{formatDateTime(selected.at)}</dd>
+              </div>
+              <div>
+                <dt>模型</dt>
+                <dd className="mono">{selected.model}</dd>
+              </div>
+              <div>
+                <dt>账号</dt>
+                <dd>{selected.account_name || "—"}</dd>
+              </div>
+              <div>
+                <dt>传输方式</dt>
+                <dd>{selected.stream ? "流式（SSE）" : "非流式"}</dd>
+              </div>
+              <div>
+                <dt>状态码</dt>
+                <dd>{selected.status || "—"}</dd>
+              </div>
+              <div>
+                <dt>响应耗时</dt>
+                <dd>{selected.latency_ms} ms</dd>
+              </div>
+              <div>
+                <dt>输入 Token</dt>
+                <dd>{formatNumber(selected.prompt_tokens)}</dd>
+              </div>
+              <div>
+                <dt>输出 Token</dt>
+                <dd>{formatNumber(selected.completion_tokens)}</dd>
+              </div>
+            </dl>
+
+            {selected.error ? (
+              <section className="detail-section">
+                <div className="detail-section-head">
+                  <h3>错误信息</h3>
+                </div>
+                <pre className="error-detail">{selected.error}</pre>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+      </Drawer>
+    </>
   );
 }

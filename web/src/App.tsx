@@ -1,42 +1,53 @@
-import { useEffect, useMemo, useState } from "react";
-import { api, getToken, post, setToken } from "./api";
-import { Icon } from "./components";
-import type { Info, Settings } from "./types";
-import Dashboard from "./pages/Dashboard";
+import { useEffect, useState } from "react";
+import { ApiError, api, getToken, setToken } from "./api";
+import { CommandPalette } from "./components/CommandPalette";
+import { Shell } from "./components/Shell";
+import { pageById, pageFromHash, type PageId } from "./navigation";
 import Accounts from "./pages/Accounts";
-import Models from "./pages/Models";
+import Dashboard from "./pages/Dashboard";
 import Keys from "./pages/Keys";
-import SettingsPage from "./pages/Settings";
-import Playground from "./pages/Playground";
 import Logs from "./pages/Logs";
+import Models from "./pages/Models";
+import Playground from "./pages/Playground";
+import SettingsPage from "./pages/Settings";
+import { Login } from "./pages/Login";
+import type { Info, Settings } from "./types";
 
-type Page = "dashboard" | "accounts" | "models" | "keys" | "playground" | "logs" | "settings";
-
-const PAGES: Array<{ id: Page; label: string; icon: string; hint: string }> = [
-  { id: "dashboard", label: "运行概览", icon: "dashboard", hint: "状态总览" },
-  { id: "accounts", label: "账号池", icon: "accounts", hint: "账号调度" },
-  { id: "models", label: "模型目录", icon: "models", hint: "可用模型" },
-  { id: "keys", label: "接入密钥", icon: "keys", hint: "客户端鉴权" },
-  { id: "playground", label: "调试台", icon: "play", hint: "在线测试" },
-  { id: "logs", label: "调用日志", icon: "logs", hint: "请求记录" },
-  { id: "settings", label: "设置", icon: "settings", hint: "服务配置" },
-];
-
-type Notice = { kind: "ok" | "err"; message: string };
+function currentPage(): PageId {
+  return pageFromHash(window.location.hash);
+}
 
 export default function App() {
   const [token, setTokenState] = useState(getToken());
   const [info, setInfo] = useState<Info | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [page, setPage] = useState<Page>("dashboard");
-  const [notice, setNotice] = useState<Notice | null>(null);
-  const [booting, setBooting] = useState(true);
+  const [page, setPage] = useState<PageId>(currentPage);
+  const [booting, setBooting] = useState(Boolean(getToken()));
+  const [bootError, setBootError] = useState("");
+  const [sessionNotice, setSessionNotice] = useState("");
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setPage(currentPage());
+      setMobileOpen(false);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    if (!window.location.hash) {
+      window.history.replaceState(null, "", "#/dashboard");
+    }
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     const onUnauthorized = () => {
       setToken("");
       setTokenState("");
       setInfo(null);
+      setSettings(null);
+      setSessionNotice("管理令牌已失效，请重新登录。");
     };
     window.addEventListener("wb-unauthorized", onUnauthorized);
     return () => window.removeEventListener("wb-unauthorized", onUnauthorized);
@@ -44,222 +55,142 @@ export default function App() {
 
   useEffect(() => {
     if (!token) {
+      setInfo(null);
+      setSettings(null);
       setBooting(false);
       return;
     }
     let alive = true;
     setBooting(true);
+    setBootError("");
     Promise.all([
       api<Info>("/admin/api/info"),
       api<{ settings: Settings }>("/admin/api/settings"),
     ])
-      .then(([i, s]) => {
-        if (alive) {
-          setInfo(i);
-          setSettings(s.settings);
-          setBooting(false);
-        }
+      .then(([nextInfo, nextSettings]) => {
+        if (!alive) return;
+        setInfo(nextInfo);
+        setSettings(nextSettings.settings);
+        setBooting(false);
       })
-      .catch(() => {
-        if (alive) setBooting(false);
+      .catch((cause) => {
+        if (!alive) return;
+        setBooting(false);
+        if (cause instanceof ApiError && cause.status === 401) return;
+        setBootError(
+          cause instanceof ApiError
+            ? cause.message
+            : "无法连接到管理服务，请确认代理已启动后重试。"
+        );
       });
     return () => {
       alive = false;
     };
-  }, [token]);
+  }, [token, bootAttempt]);
 
-  const notify = (kind: "ok" | "err", message: string) => {
-    setNotice({ kind, message });
-    window.setTimeout(() => setNotice(null), 4200);
+  useEffect(() => {
+    document.title = `${pageById(page).label} · WorkBuddy Proxy`;
+  }, [page]);
+
+  useEffect(() => {
+    if (!info) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [info]);
+
+  const login = (nextToken: string) => {
+    setSessionNotice("");
+    setBootError("");
+    setToken(nextToken);
+    setTokenState(nextToken);
+    setBootAttempt((attempt) => attempt + 1);
   };
 
-  const activePage = useMemo(() => PAGES.find((p) => p.id === page)!, [page]);
-  const onSettingsSaved = (next: Settings) => setSettings(next);
+  const logout = () => {
+    setToken("");
+    setTokenState("");
+    setInfo(null);
+    setSettings(null);
+    setSessionNotice("");
+    setPaletteOpen(false);
+    setMobileOpen(false);
+  };
+
+  const goTo = (next: PageId) => {
+    setPaletteOpen(false);
+    if (next === page) return;
+    window.location.hash = `#/${next}`;
+  };
 
   if (!token) {
-    return <Login onLogin={(t) => setTokenState(t)} />;
+    return <Login onLogin={login} initialError={sessionNotice || undefined} />;
   }
+
   if (booting) {
     return (
-      <div className="boot">
-        <div className="boot-logo">WB</div>
-        <div className="boot-text">正在连接 WorkBuddy Proxy…</div>
+      <div className="boot-screen">
+        <div className="boot-mark">
+          <span>W</span>
+          <i />
+        </div>
+        <div className="boot-copy">
+          <strong>WorkBuddy Proxy</strong>
+          <span>正在连接管理服务…</span>
+        </div>
+        <div className="boot-track">
+          <span />
+        </div>
       </div>
     );
   }
+
   if (!info) {
-    return <Login onLogin={(t) => setTokenState(t)} initialError="管理令牌无效或已过期" />;
+    return (
+      <Login
+        onLogin={login}
+        initialError={bootError || sessionNotice || "管理服务暂时不可用，请稍后重试。"}
+      />
+    );
   }
 
   return (
-    <div className="shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">WB</div>
-          <div className="brand-copy">
-            <div className="brand-name">WorkBuddy</div>
-            <div className="brand-sub">Proxy Console · v{info.version}</div>
-          </div>
-        </div>
-        <div className="nav-caption">工作台</div>
-        <nav className="nav" aria-label="主导航">
-          {PAGES.map((p) => (
-            <button
-              key={p.id}
-              className={`nav-item ${page === p.id ? "active" : ""}`}
-              onClick={() => setPage(p.id)}
-              aria-current={page === p.id ? "page" : undefined}
-              title={p.label}
-            >
-              <span className="nav-icon">
-                <Icon name={p.icon} />
-              </span>
-              <span className="nav-copy">
-                <span className="nav-label">{p.label}</span>
-                <span className="nav-hint">{p.hint}</span>
-              </span>
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          <div className="service-card">
-            <div className="status-line">
-              <span className="dot dot-green" />
-              <span>运行正常</span>
-              <span className="service-label">online</span>
-            </div>
-            <div className="mono small truncate">{info.upstream}</div>
-          </div>
-          <button
-            className="ghost logout"
-            onClick={() => {
-              setToken("");
-              setTokenState("");
-              setInfo(null);
-            }}
-          >
-            <Icon name="logout" size={16} />
-            退出管理
-          </button>
-        </div>
-      </aside>
-
-      <main className="main">
-        <header className="topbar">
-          <div className="topbar-title">
-            <div className="eyebrow">WorkBuddy Proxy / {activePage.hint}</div>
-            <h1>{activePage.label}</h1>
-          </div>
-          <div className="topbar-right">
-            {settings && (
-              <span className="strategy-pill" title="当前账号调度策略">
-                <Icon name="zap" size={15} />
-                {strategyLabel(settings.rotation_strategy)}
-              </span>
-            )}
-            <span className="pill">
-              <span className="dot dot-green" />
-              已连接
-            </span>
-            <span className="endpoint-chip mono">{info.bind}</span>
-          </div>
-        </header>
-
-        <section className="content">
-          {page === "dashboard" && (
-            <Dashboard
-              notify={notify}
-              onGoAccounts={() => setPage("accounts")}
-              onGoLogs={() => setPage("logs")}
-            />
-          )}
-          {page === "accounts" && <Accounts notify={notify} />}
-          {page === "models" && <Models notify={notify} />}
-          {page === "keys" && <Keys notify={notify} />}
-          {page === "playground" && <Playground notify={notify} />}
-          {page === "logs" && <Logs notify={notify} />}
-          {page === "settings" && <SettingsPage notify={notify} onSaved={onSettingsSaved} />}
-        </section>
-      </main>
-
-      {notice && (
-        <div className={`toast ${notice.kind === "ok" ? "toast-ok" : "toast-err"}`}>
-          <Icon name={notice.kind === "ok" ? "check" : "warning"} size={16} />
-          {notice.message}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Login({ onLogin, initialError }: { onLogin: (token: string) => void; initialError?: string }) {
-  const [value, setValue] = useState("");
-  const [error, setError] = useState(initialError || "");
-  const [busy, setBusy] = useState(false);
-
-  const submit = async () => {
-    if (!value.trim() || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      await post("/admin/api/login", { token: value.trim() });
-      setToken(value.trim());
-      onLogin(value.trim());
-    } catch (e: any) {
-      setError(e?.message || "登录失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="login">
-      <div className="login-ambient login-ambient-a" />
-      <div className="login-ambient login-ambient-b" />
-      <div className="login-card">
-        <div className="login-brand">
-          <div className="brand-mark large">WB</div>
-          <div>
-            <h1>WorkBuddy Proxy</h1>
-            <p>多账号轮询 · OpenAI / Anthropic 兼容网关</p>
-          </div>
-        </div>
-        <div className="login-caption">
-          <span className="login-rule" />
-          安全管理入口
-        </div>
-        <label className="field">
-          <span>管理令牌</span>
-          <input
-            type="password"
-            value={value}
-            autoFocus
-            placeholder="wbadmin_..."
-            onChange={(e) => setValue(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submit()}
+    <>
+      <Shell
+        page={page}
+        info={info}
+        settings={settings}
+        mobileOpen={mobileOpen}
+        onMobileOpen={() => setMobileOpen(true)}
+        onMobileClose={() => setMobileOpen(false)}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onLogout={logout}
+      >
+        {page === "dashboard" ? <Dashboard info={info} /> : null}
+        {page === "accounts" ? <Accounts /> : null}
+        {page === "models" ? <Models /> : null}
+        {page === "keys" ? <Keys /> : null}
+        {page === "playground" ? <Playground /> : null}
+        {page === "logs" ? <Logs /> : null}
+        {page === "settings" ? (
+          <SettingsPage
+            info={info}
+            initialSettings={settings}
+            onSaved={(next) => setSettings(next)}
           />
-        </label>
-        {error && <div className="login-error">{error}</div>}
-        <button className="primary wide" onClick={submit} disabled={busy}>
-          {busy ? "验证中…" : "进入控制台"}
-        </button>
-        <p className="login-hint">
-          令牌位于服务端 <code>data/admin_token.txt</code>，也可通过环境变量{" "}
-          <code>WB_ADMIN_TOKEN</code> 指定。
-        </p>
-      </div>
-      <div className="login-foot">
-        <span className="dot dot-green" />
-        OpenAI 兼容 · Anthropic 兼容 · SSE 流式转发
-      </div>
-    </div>
+        ) : null}
+      </Shell>
+      <CommandPalette
+        open={paletteOpen}
+        current={page}
+        onClose={() => setPaletteOpen(false)}
+        onSelect={goTo}
+      />
+    </>
   );
-}
-
-function strategyLabel(strategy: Settings["rotation_strategy"]) {
-  return {
-    round_robin: "轮询调度",
-    least_recent: "最少使用",
-    weighted: "加权随机",
-  }[strategy];
 }
