@@ -28,6 +28,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.1", features = ["v4"] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
 strip = true
