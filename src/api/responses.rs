@@ -401,9 +401,17 @@ fn build_messages(obj: &Map<String, Value>, previous: Option<&str>) -> ApiResult
     match obj.get("input") {
         Some(Value::String(text)) => messages.push(json!({"role": "user", "content": text})),
         Some(Value::Array(items)) => {
+            // Tool images are relayed as a user message after the whole run of
+            // tool outputs, never between a tool call and its sibling results:
+            // the upstream rejects that shape as calls and results not matching.
+            let mut pending_images = Vec::new();
             for item in items {
-                push_input_item(item, &mut messages);
+                if !is_tool_output_item(item) {
+                    flush_tool_images(&mut messages, &mut pending_images);
+                }
+                push_input_item(item, &mut messages, &mut pending_images);
             }
+            flush_tool_images(&mut messages, &mut pending_images);
         }
         Some(Value::Null) | None => {}
         _ => return Err(ApiError::bad_request("input must be a string or an array")),
@@ -481,7 +489,25 @@ const CONTINUATION_NUDGE: &str = "\
 4. 需要修改文件时使用文件编辑工具；一次改不完就连续调用多次，不要中途停下来征求意见。
 5. 补丁应用失败（上下文不匹配、范围过大）时，把改动拆成更小的 hunk 重新提交，不要放弃，也不要用文字解释失败原因代替重试。";
 
-fn push_input_item(item: &Value, messages: &mut Vec<Value>) {
+fn is_tool_output_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output")
+    )
+}
+
+/// Append the images collected from a run of tool outputs as one user message.
+fn flush_tool_images(messages: &mut Vec<Value>, pending: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": Value::Array(std::mem::take(pending)),
+    }));
+}
+
+fn push_input_item(item: &Value, messages: &mut Vec<Value>, pending_images: &mut Vec<Value>) {
     let Some(obj) = item.as_object() else {
         if let Some(text) = item.as_str() {
             messages.push(json!({"role": "user", "content": text}));
@@ -545,12 +571,11 @@ fn push_input_item(item: &Value, messages: &mut Vec<Value>) {
             if let Some(value) = obj.get("output") {
                 let images = output_images(value);
                 if !images.is_empty() {
-                    let mut parts = vec![json!({
+                    pending_images.push(json!({
                         "type": "text",
                         "text": format!("Images returned by tool call {call_id}:"),
-                    })];
-                    parts.extend(images);
-                    messages.push(json!({"role": "user", "content": parts}));
+                    }));
+                    pending_images.extend(images);
                 }
             }
         }
@@ -1697,6 +1722,36 @@ mod tests {
         assert_eq!(parts[0]["type"], "text");
         assert!(parts[0]["text"].as_str().unwrap().contains("call_img"));
         assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn images_follow_all_parallel_tool_results() {
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"}]},
+                {"type": "function_call", "name": "view_image", "arguments": "{\"path\":\"/tmp/a.png\"}", "call_id": "call_img"},
+                {"type": "function_call", "name": "shell", "arguments": "{\"cmd\":\"ls\"}", "call_id": "call_sh"},
+                {"type": "function_call_output", "call_id": "call_img", "output": [
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]},
+                {"type": "function_call_output", "call_id": "call_sh", "output": "ok"},
+            ]
+        });
+        let messages = build_messages(body.as_object().unwrap(), None).unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "tool", "user"],
+            "images must come after every tool result: {messages:?}"
+        );
+        assert_eq!(messages[2]["tool_call_id"], "call_img");
+        assert_eq!(messages[3]["tool_call_id"], "call_sh");
+        let parts = messages[4]["content"].as_array().expect("content parts");
+        assert!(parts[0]["text"].as_str().unwrap().contains("call_img"));
         assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 

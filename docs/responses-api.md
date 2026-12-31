@@ -80,7 +80,7 @@ POST /v1/responses                    responses::create                  POST /v
 其它带 text 的 item                        → {role:"user", content:text}
 ```
 
-`function_call_output.output` 若是 part 数组（Codex `view_image` 会返回 `[{type:"input_image",image_url:...}]`），文本照常进 `tool.content`，图片再作为紧随其后的一条 `user` 消息转发（`[{type:"text",...},{type:"image_url",image_url:{url}}]`）。Chat 的 `tool` 消息无法携带图片，丢弃这些 part 会让模型只看到空输出，误以为工具没有返回内容。
+`function_call_output.output` 若是 part 数组（Codex `view_image` 会返回 `[{type:"input_image",image_url:...}]`），文本照常进 `tool.content`，图片再作为一条 `user` 消息转发（`[{type:"text",...},{type:"image_url",image_url:{url}}]`）。Chat 的 `tool` 消息无法携带图片，丢弃这些 part 会让模型只看到空输出，误以为工具没有返回内容。**这条 `user` 消息必须放在整轮连续的 tool 输出之后**，不能插在两条并行工具的 `role:"tool"` 消息之间，否则上游会报 `11148 tool calls and tool results do not match`（`pending_images` 在非 tool 输出 item 处才 flush）。
 
 三个必须注意的实现细节：
 
