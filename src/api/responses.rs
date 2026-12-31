@@ -538,6 +538,21 @@ fn push_input_item(item: &Value, messages: &mut Vec<Value>) {
                 "tool_call_id": call_id,
                 "content": output,
             }));
+            // Chat tool messages carry text only, so images returned by a tool
+            // (Codex's view_image is the common case) are relayed as a following
+            // user vision message. Dropping them here leaves the model blind to
+            // screenshots even though the tool itself ran successfully.
+            if let Some(value) = obj.get("output") {
+                let images = output_images(value);
+                if !images.is_empty() {
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": format!("Images returned by tool call {call_id}:"),
+                    })];
+                    parts.extend(images);
+                    messages.push(json!({"role": "user", "content": parts}));
+                }
+            }
         }
         // Reasoning items are upstream-specific state; nothing to replay.
         "reasoning" => {}
@@ -598,11 +613,13 @@ fn output_text(value: &Value) -> String {
         Value::Array(parts) => {
             let mut out = String::new();
             for part in parts {
-                let text = part
+                let Some(text) = part
                     .get("text")
                     .and_then(Value::as_str)
                     .or_else(|| part.as_str())
-                    .unwrap_or_default();
+                else {
+                    continue;
+                };
                 if !out.is_empty() {
                     out.push('\n');
                 }
@@ -613,6 +630,23 @@ fn output_text(value: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Collect images embedded in a Responses tool output. Chat tool messages
+/// cannot carry images portably, so callers relay them as a following user
+/// message, as the Anthropic adapter does for `tool_result` images.
+fn output_images(value: &Value) -> Vec<Value> {
+    let Value::Array(parts) = value else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+            Some("input_image" | "image_url") => image_url_of(part)
+                .map(|url| json!({"type": "image_url", "image_url": {"url": url}})),
+            _ => None,
+        })
+        .collect()
 }
 
 fn image_url_of(part: &Value) -> Option<String> {
@@ -1640,6 +1674,30 @@ mod tests {
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call_1");
         assert_eq!(messages[2]["content"], "a.txt");
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn relays_images_from_tool_output_as_a_following_user_message() {
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look"}]},
+                {"type": "function_call", "name": "view_image", "arguments": "{\"path\":\"/tmp/a.png\"}", "call_id": "call_img"},
+                {"type": "function_call_output", "call_id": "call_img", "output": [
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]}
+            ]
+        });
+        let messages = build_messages(body.as_object().unwrap(), None).unwrap();
+        assert_eq!(messages.len(), 4, "image must not be dropped: {messages:?}");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["content"], "");
+        assert_eq!(messages[3]["role"], "user");
+        let parts = messages[3]["content"].as_array().expect("content parts");
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("call_img"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 
     #[test]

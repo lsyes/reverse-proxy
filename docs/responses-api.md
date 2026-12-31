@@ -80,6 +80,8 @@ POST /v1/responses                    responses::create                  POST /v
 其它带 text 的 item                        → {role:"user", content:text}
 ```
 
+`function_call_output.output` 若是 part 数组（Codex `view_image` 会返回 `[{type:"input_image",image_url:...}]`），文本照常进 `tool.content`，图片再作为紧随其后的一条 `user` 消息转发（`[{type:"text",...},{type:"image_url",image_url:{url}}]`）。Chat 的 `tool` 消息无法携带图片，丢弃这些 part 会让模型只看到空输出，误以为工具没有返回内容。
+
 三个必须注意的实现细节：
 
 1. **连续的工具调用要合并进同一条 assistant 消息**。chat 协议要求一轮里的多个 call 挂在同一个 `tool_calls[]` 下，否则上游解析出错。`push_assistant_call` 用 `messages.last_mut()` 判断末尾是否已是"无内容且有 tool_calls 的 assistant"，是则 push 进去（注意 `call.clone()`，直接 move 会所有权报错）。
