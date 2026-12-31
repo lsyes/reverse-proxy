@@ -16,7 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 futures-util = "0.3"
 mime_guess = "2.0.5"
 rand = "0.10.3"
-reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "deflate", "native-tls"] }
+reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "deflate", "native-tls", "query"] }
 rust-embed = { version = "8.13.0", features = ["debug-embed"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

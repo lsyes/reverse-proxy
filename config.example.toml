@@ -16,6 +16,9 @@ cors_origins = ["*"]
 
 [upstream]
 endpoint = "https://copilot.tencent.com"
+# 扫码 / 手机验证码登录使用的 WorkBuddy 网页登录地址。
+# 如果账号在海外版，改成对应的网页登录域名。
+login_endpoint = "https://www.workbuddy.cn"
 timeout_secs = 600
 connect_timeout_secs = 20
 user_agent = "WorkBuddy/5.5.6 (CLI/2.137.1)"

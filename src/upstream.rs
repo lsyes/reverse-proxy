@@ -1,7 +1,7 @@
 use crate::config::UpstreamConfig;
 use crate::conversation::ConversationIds;
 use anyhow::{Context, Result};
-use reqwest::{Response, StatusCode};
+use reqwest::{Method, Response, StatusCode};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -17,6 +17,46 @@ pub struct RefreshResult {
     pub refresh_token: Option<String>,
     pub expires_in: Option<i64>,
     pub refresh_expires_in: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SigninSmsResult {
+    pub status: String,
+    pub retry_after: Option<i64>,
+    pub captcha_app_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginToken {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: Option<i64>,
+    pub refresh_expires_in: Option<i64>,
+    pub enterprise_id: Option<String>,
+}
+
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn signin_base(cfg: &UpstreamConfig) -> String {
+    format!(
+        "{}/auth-v2/realms/copilot/signin",
+        cfg.login_endpoint.trim_end_matches('/')
+    )
+}
+
+fn signin_error(status: StatusCode, body: &str) -> anyhow::Error {
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let detail = parsed
+        .get("error_description")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("message").and_then(Value::as_str))
+        .or_else(|| parsed.get("msg").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| truncate(body, 300));
+    anyhow::anyhow!("signin HTTP {}: {}", status.as_u16(), detail)
 }
 
 impl UpstreamClient {
@@ -118,6 +158,356 @@ impl UpstreamClient {
                 .map(ToString::to_string),
             expires_in: data.get("expiresIn").and_then(Value::as_i64),
             refresh_expires_in: data.get("refreshExpiresIn").and_then(Value::as_i64),
+        })
+    }
+
+    // ----------------------------------------------------- web sign-in (QR/SMS)
+
+    fn signin_request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let base = self.cfg.login_endpoint.trim_end_matches('/');
+        self.http
+            .request(method, format!("{}{}", signin_base(&self.cfg), path))
+            .header("Accept", "application/json")
+            .header("Origin", base)
+            .header("Referer", format!("{base}/login/"))
+            .header("User-Agent", &self.cfg.user_agent)
+    }
+
+    async fn signin_json(&self, response: Response) -> Result<Value> {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(signin_error(status, &text));
+        }
+        serde_json::from_str(&text)
+            .with_context(|| format!("signin response is not json: {}", truncate(&text, 300)))
+    }
+
+    /// Start a phone-number sign-in session. Returns the opaque `session_state`.
+    pub async fn signin_phone_start(&self) -> Result<String> {
+        let v = self
+            .signin_json(
+                self.signin_request(Method::GET, "/phone/login")
+                    .query(&[("platform", "web")])
+                    .send()
+                    .await
+                    .context("starting phone sign-in")?,
+            )
+            .await?;
+        v.get("session_state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| anyhow::anyhow!("phone sign-in response missing session_state"))
+    }
+
+    pub async fn signin_phone_send_sms(
+        &self,
+        session_state: &str,
+        phone: &str,
+    ) -> Result<SigninSmsResult> {
+        let response = self
+            .signin_request(Method::POST, "/phone/sms")
+            .json(&serde_json::json!({
+                "session_state": session_state,
+                "phone": phone,
+            }))
+            .send()
+            .await
+            .context("sending sign-in sms")?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let error = v.get("error").and_then(Value::as_str).unwrap_or("");
+        let state = v.get("status").and_then(Value::as_str).unwrap_or("");
+        if error == "captcha_required" || state == "captcha_required" {
+            return Ok(SigninSmsResult {
+                status: "captcha_required".into(),
+                retry_after: None,
+                captcha_app_id: v
+                    .get("captcha_appid")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+        if !status.is_success() {
+            return Err(signin_error(status, &text));
+        }
+        match state {
+            "ok" | "cooldown" => Ok(SigninSmsResult {
+                status: state.to_string(),
+                retry_after: v.get("retry_after").and_then(json_i64),
+                captcha_app_id: None,
+            }),
+            _ => Err(anyhow::anyhow!(
+                "unexpected sms response: {}",
+                truncate(&text, 300)
+            )),
+        }
+    }
+
+    pub async fn signin_phone_verify(
+        &self,
+        session_state: &str,
+        phone: &str,
+        code: &str,
+    ) -> Result<Value> {
+        self.signin_json(
+            self.signin_request(Method::POST, "/phone/verify")
+                .json(&serde_json::json!({
+                    "session_state": session_state,
+                    "phone": phone,
+                    "sms_code": code,
+                    "skip_enterprise": true,
+                }))
+                .send()
+                .await
+                .context("verifying sign-in sms")?,
+        )
+        .await
+    }
+
+    pub async fn signin_phone_confirm(
+        &self,
+        session_state: &str,
+        confirm_token: &str,
+    ) -> Result<Value> {
+        self.signin_json(
+            self.signin_request(Method::POST, "/phone/confirm")
+                .json(&serde_json::json!({
+                    "session_state": session_state,
+                    "confirm_token": confirm_token,
+                    "skip_enterprise": true,
+                }))
+                .send()
+                .await
+                .context("confirming phone sign-in")?,
+        )
+        .await
+    }
+
+    /// Exchange the one-time sign-in ticket for the WorkBuddy token pair.
+    pub async fn signin_finalize(&self, session_state: &str, ticket: &str) -> Result<LoginToken> {
+        let v = self
+            .signin_json(
+                self.signin_request(Method::GET, "/finalize")
+                    .query(&[
+                        ("ticket", ticket),
+                        ("response_type", "token"),
+                        ("session_state", session_state),
+                        ("mfa_required", "true"),
+                    ])
+                    .send()
+                    .await
+                    .context("finalizing sign-in")?,
+            )
+            .await?;
+        let body = v.get("data").unwrap_or(&v);
+        let access_token = body
+            .get("access_token")
+            .or_else(|| body.get("accessToken"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let Some(access_token) = access_token else {
+            let reason = body
+                .get("reason")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("error_description").and_then(Value::as_str))
+                .unwrap_or("sign-in did not return a token");
+            anyhow::bail!("{reason}");
+        };
+        Ok(LoginToken {
+            access_token: access_token.to_string(),
+            refresh_token: body
+                .get("refresh_token")
+                .or_else(|| body.get("refreshToken"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            expires_in: body
+                .get("expires_in")
+                .or_else(|| body.get("expiresIn"))
+                .and_then(json_i64),
+            refresh_expires_in: body
+                .get("refresh_expires_in")
+                .or_else(|| body.get("refreshExpiresIn"))
+                .and_then(json_i64),
+            enterprise_id: body
+                .get("enterprise_id")
+                .or_else(|| body.get("enterpriseId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string),
+        })
+    }
+
+    fn plugin_request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let endpoint = self.cfg.endpoint.trim_end_matches('/');
+        self.http
+            .request(method, format!("{endpoint}{path}"))
+            .header("Accept", "application/json")
+            .header("X-No-Authorization", "true")
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .header("X-Product-Version", &self.cfg.product_version)
+            .header("X-Product", &self.cfg.product_type)
+            .header("X-IDE-Type", &self.cfg.ide_type)
+            .header("X-IDE-Name", &self.cfg.ide_name)
+            .header("X-IDE-Version", &self.cfg.product_version)
+            .header("User-Agent", &self.cfg.user_agent)
+    }
+
+    /// Ask the API for a pending external-login request. The returned `authUrl`
+    /// opens the official WorkBuddy login page (WeChat QR + phone SMS); once
+    /// the user finishes there, the page hands the token off to this `state`.
+    pub async fn plugin_auth_state(&self) -> Result<(String, String)> {
+        let response = self
+            .plugin_request(Method::POST, "/v2/plugin/auth/state?platform=workbuddy")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .context("starting external login")?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!(
+                "login state HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 300)
+            );
+        }
+        let v: Value = serde_json::from_str(&text).with_context(|| {
+            format!("login state response is not json: {}", truncate(&text, 300))
+        })?;
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let state = data
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("login state response missing state"))?;
+        let mut auth_url = data
+            .get("authUrl")
+            .or_else(|| data.get("auth_url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("login state response missing authUrl"))?
+            .to_string();
+        // The desktop app appends its version so the login page picks the
+        // matching client build. Keep the same shape here.
+        if let Ok(mut url) = reqwest::Url::parse(&auth_url) {
+            if !url.query_pairs().any(|(k, _)| k == "version") {
+                url.query_pairs_mut()
+                    .append_pair("version", &self.cfg.product_version);
+                auth_url = url.to_string();
+            }
+        }
+        Ok((state.to_string(), auth_url))
+    }
+
+    /// Poll the pending external-login request. `Ok(None)` means the user has
+    /// not finished logging in yet (upstream code 11217).
+    pub async fn plugin_auth_token(&self, state: &str) -> Result<Option<LoginToken>> {
+        let response = self
+            .plugin_request(Method::GET, "/v2/plugin/auth/token")
+            .query(&[("state", state)])
+            .send()
+            .await
+            .context("polling external login")?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!(
+                "login poll HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 300)
+            );
+        }
+        let v: Value = serde_json::from_str(&text).with_context(|| {
+            format!("login poll response is not json: {}", truncate(&text, 300))
+        })?;
+        if v.get("code").and_then(Value::as_i64) == Some(11217) {
+            return Ok(None);
+        }
+        let body = v.get("data").unwrap_or(&v);
+        let access = body
+            .get("accessToken")
+            .or_else(|| body.get("access_token"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let Some(access) = access else {
+            let msg = v
+                .get("msg")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("login poll did not return a token");
+            anyhow::bail!("{msg}");
+        };
+        Ok(Some(LoginToken {
+            access_token: access.to_string(),
+            refresh_token: body
+                .get("refreshToken")
+                .or_else(|| body.get("refresh_token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            expires_in: body
+                .get("expiresIn")
+                .or_else(|| body.get("expires_in"))
+                .and_then(json_i64),
+            refresh_expires_in: body
+                .get("refreshExpiresIn")
+                .or_else(|| body.get("refresh_expires_in"))
+                .and_then(json_i64),
+            enterprise_id: body
+                .get("enterpriseId")
+                .or_else(|| body.get("enterprise_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string),
+        }))
+    }
+
+    /// Read the account list for a freshly issued access token. The account
+    /// list is only used to recover a friendly display name; callers fall back
+    /// to the token claims when this fails.
+    pub async fn fetch_login_accounts(&self, access_token: &str) -> Result<Value> {
+        let endpoint = self.cfg.endpoint.trim_end_matches('/');
+        let url = format!("{endpoint}/v2/plugin/accounts");
+        let mut req = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .header("X-Product-Version", &self.cfg.product_version)
+            .header("X-Product", &self.cfg.product_type)
+            .header("X-IDE-Type", &self.cfg.ide_type)
+            .header("X-IDE-Name", &self.cfg.ide_name)
+            .header("X-IDE-Version", &self.cfg.product_version)
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .header("User-Agent", &self.cfg.user_agent);
+        if let Ok(base) = reqwest::Url::parse(&self.cfg.login_endpoint) {
+            if let Some(host) = base.host_str() {
+                req = req.header("X-Domain", host);
+            }
+        }
+        let resp = req.send().await.context("fetching login accounts")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!(
+                "login accounts HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 300)
+            );
+        }
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "login accounts response is not json: {}",
+                truncate(&text, 300)
+            )
         })
     }
 

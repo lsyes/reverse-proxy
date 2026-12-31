@@ -12,6 +12,7 @@ import {
 } from "../api";
 import { humanizeError, isRefreshTokenRevoked } from "../errors";
 import { Icon } from "../components/Icon";
+import { LoginDialog } from "../components/LoginDialog";
 import {
   Badge,
   Button,
@@ -124,6 +125,7 @@ export default function Accounts() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [importing, setImporting] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -234,6 +236,19 @@ export default function Accounts() {
     }
   };
 
+  const handleLoginDone = useCallback(
+    async (account: { name: string }) => {
+      setLoginOpen(false);
+      toast.success(`已登录并添加账号 ${account.name}`);
+      try {
+        await fetchAccounts();
+      } catch (cause) {
+        toast.error(cause instanceof Error ? cause.message : "刷新账号池失败");
+      }
+    },
+    [fetchAccounts, toast]
+  );
+
   const openAdd = () => {
     setAddForm(EMPTY_ADD);
     setAddError("");
@@ -333,11 +348,14 @@ export default function Accounts() {
       description="管理 WorkBuddy 账号，控制令牌刷新、积分与调度优先级。"
       actions={
         <>
+          <Button variant="primary" icon="user" onClick={() => setLoginOpen(true)}>
+            扫码 / 短信登录
+          </Button>
+          <Button variant="secondary" icon="plus" onClick={openAdd}>
+            添加账号
+          </Button>
           <Button variant="ghost" icon="download" loading={importing} onClick={importLocal}>
             {importing ? "导入中…" : "导入本机账号"}
-          </Button>
-          <Button variant="primary" icon="plus" onClick={openAdd}>
-            添加账号
           </Button>
         </>
       }
@@ -374,8 +392,8 @@ export default function Accounts() {
             <strong>{invalidAccounts.length} 个账号需要重新授权</strong>
             <p>
               {hasRevokedToken
-                ? "WorkBuddy 刷新令牌已失效（refresh token revoked）。请重新登录 WorkBuddy 桌面端，再点击「导入本机账号」，或用新的令牌编辑账号。"
-                : "上游拒绝了账号访问令牌。请重新登录 WorkBuddy 桌面端，再点击「导入本机账号」，或用新的访问令牌编辑账号。"}
+                ? "WorkBuddy 刷新令牌已失效（refresh token revoked）。请重新登录（扫码 / 短信登录，或在桌面端重新登录后导入本机账号），同一份旧令牌重复导入无法恢复。"
+                : "上游拒绝了账号访问令牌。请重新登录（扫码 / 短信登录，或重新导入本机账号），或用新的访问令牌编辑账号。"}
             </p>
           </div>
           <Button variant="secondary" size="sm" onClick={() => setFilter("invalid")}>
@@ -453,7 +471,10 @@ export default function Accounts() {
             description="导入本机 WorkBuddy 会话，或粘贴访问令牌手动添加。请求会按调度策略在账号间自动轮换。"
             action={
               <>
-                <Button variant="primary" icon="download" loading={importing} onClick={importLocal}>
+                <Button variant="primary" icon="user" onClick={() => setLoginOpen(true)}>
+                  扫码 / 短信登录
+                </Button>
+                <Button icon="download" loading={importing} onClick={importLocal}>
                   导入本机账号
                 </Button>
                 <Button icon="plus" onClick={openAdd}>
@@ -593,12 +614,18 @@ export default function Accounts() {
         <div>
           <strong>令牌从哪里来？</strong>
           <p>
-            WorkBuddy 桌面端的登录会话保存在本机文件中，代理可以直接读取并自动刷新，也可以把其他设备登录后的
+            可以直接在代理里扫码或使用手机验证码登录 WorkBuddy；也可以导入 WorkBuddy 桌面端的本机会话，或把其他设备登录后的
             accessToken / refreshToken 添加到这里。
           </p>
           <code>~/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info</code>
         </div>
       </aside>
+
+      <LoginDialog
+        open={loginOpen}
+        onClose={() => setLoginOpen(false)}
+        onDone={handleLoginDone}
+      />
 
       <Drawer
         open={Boolean(selected)}

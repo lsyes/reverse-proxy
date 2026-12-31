@@ -227,6 +227,243 @@ pub async fn import_local(State(state): State<SharedState>) -> Response {
     }
 }
 
+// -------------------------------------------------------- web sign-in (QR/SMS)
+
+fn login_upstream_error(e: anyhow::Error) -> Response {
+    ApiError::upstream(
+        StatusCode::BAD_GATEWAY,
+        format!("login failed: {e:#}"),
+        None,
+    )
+    .into_response()
+}
+
+fn normalize_phone(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    if cleaned.starts_with('+') || cleaned.is_empty() {
+        cleaned
+    } else {
+        format!("+86{cleaned}")
+    }
+}
+
+async fn finalize_login(state: &SharedState, session_state: &str, ticket: &str) -> Response {
+    match state.http.signin_finalize(session_state, ticket).await {
+        Ok(token) => match state
+            .login_account(
+                token.access_token,
+                token.refresh_token,
+                token.expires_in,
+                token.refresh_expires_in,
+                token.enterprise_id,
+            )
+            .await
+        {
+            Ok(acc) => Json(json!({
+                "status": "done",
+                "account": account_dto(&acc, now_ms()),
+            }))
+            .into_response(),
+            Err(e) => e.into_response(),
+        },
+        Err(e) => login_upstream_error(e),
+    }
+}
+
+async fn finish_signin(state: &SharedState, session_state: &str, verify: &Value) -> Response {
+    let status = verify.get("status").and_then(Value::as_str).unwrap_or("");
+    match status {
+        "ready_to_login" => {
+            let Some(ticket) = verify
+                .get("ticket")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return ApiError::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    "login verification did not return a ticket",
+                    None,
+                )
+                .into_response();
+            };
+            finalize_login(state, session_state, ticket).await
+        }
+        "confirm_bind" => {
+            let Some(confirm_token) = verify
+                .get("confirm_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return ApiError::bad_request("该手机号需要绑定确认，但上游未返回确认信息")
+                    .into_response();
+            };
+            match state
+                .http
+                .signin_phone_confirm(session_state, confirm_token)
+                .await
+            {
+                Ok(confirmed) => {
+                    let confirmed_status = confirmed
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let ticket = confirmed
+                        .get("ticket")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    match (confirmed_status, ticket) {
+                        ("ready_to_login", Some(ticket)) => {
+                            finalize_login(state, session_state, ticket).await
+                        }
+                        ("oneid_required", _) => ApiError::bad_request(
+                            "该账号需要使用企业微信 / OneID 登录，请使用二维码或浏览器登录方式",
+                        )
+                        .into_response(),
+                        (other, _) => ApiError::upstream(
+                            StatusCode::BAD_GATEWAY,
+                            format!("login confirmation returned unexpected status: {other}"),
+                            None,
+                        )
+                        .into_response(),
+                    }
+                }
+                Err(e) => login_upstream_error(e),
+            }
+        }
+        "oneid_required" => ApiError::bad_request(
+            "该账号需要使用企业微信 / OneID 登录，请使用二维码或浏览器登录方式",
+        )
+        .into_response(),
+        "account_unavailable" => {
+            let reason = verify
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("账号当前不可用");
+            ApiError::bad_request(reason.to_string()).into_response()
+        }
+        "register_required" => {
+            ApiError::bad_request("该手机号尚未注册 WorkBuddy，无法直接登录").into_response()
+        }
+        other => ApiError::upstream(
+            StatusCode::BAD_GATEWAY,
+            format!("login returned unexpected status: {other}"),
+            None,
+        )
+        .into_response(),
+    }
+}
+
+/// Start an external-login request. Returns the URL the user should open (the
+/// official login page supports WeChat QR and phone SMS). The page hands the
+/// resulting token back keyed by `state`, which the console then polls.
+pub async fn login_handoff_start(State(state): State<SharedState>) -> Response {
+    match state.http.plugin_auth_state().await {
+        Ok((state_id, auth_url)) => Json(json!({
+            "state": state_id,
+            "auth_url": auth_url,
+        }))
+        .into_response(),
+        Err(e) => login_upstream_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LoginPollQuery {
+    pub state: String,
+}
+
+pub async fn login_handoff_poll(
+    State(state): State<SharedState>,
+    Query(q): Query<LoginPollQuery>,
+) -> Response {
+    match state.http.plugin_auth_token(&q.state).await {
+        Ok(None) => Json(json!({"status": "pending"})).into_response(),
+        Ok(Some(token)) => match state
+            .login_account(
+                token.access_token,
+                token.refresh_token,
+                token.expires_in,
+                token.refresh_expires_in,
+                token.enterprise_id,
+            )
+            .await
+        {
+            Ok(acc) => Json(json!({
+                "status": "done",
+                "account": account_dto(&acc, now_ms()),
+            }))
+            .into_response(),
+            Err(e) => e.into_response(),
+        },
+        Err(e) => login_upstream_error(e),
+    }
+}
+
+pub async fn login_sms_start(State(state): State<SharedState>) -> Response {
+    match state.http.signin_phone_start().await {
+        Ok(session_state) => Json(json!({"session_state": session_state})).into_response(),
+        Err(e) => login_upstream_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SmsSendRequest {
+    pub session_state: String,
+    pub phone: String,
+}
+
+pub async fn login_sms_send(
+    State(state): State<SharedState>,
+    Json(req): Json<SmsSendRequest>,
+) -> Response {
+    let phone = normalize_phone(&req.phone);
+    if phone.is_empty() {
+        return ApiError::bad_request("手机号格式不正确").into_response();
+    }
+    match state
+        .http
+        .signin_phone_send_sms(&req.session_state, &phone)
+        .await
+    {
+        Ok(result) => Json(json!({
+            "status": result.status,
+            "retry_after": result.retry_after,
+            "captcha_app_id": result.captcha_app_id,
+        }))
+        .into_response(),
+        Err(e) => login_upstream_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SmsVerifyRequest {
+    pub session_state: String,
+    pub phone: String,
+    pub code: String,
+}
+
+pub async fn login_sms_verify(
+    State(state): State<SharedState>,
+    Json(req): Json<SmsVerifyRequest>,
+) -> Response {
+    let phone = normalize_phone(&req.phone);
+    if phone.is_empty() {
+        return ApiError::bad_request("手机号格式不正确").into_response();
+    }
+    let verify = match state
+        .http
+        .signin_phone_verify(&req.session_state, &phone, req.code.trim())
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return login_upstream_error(e),
+    };
+    finish_signin(&state, &req.session_state, &verify).await
+}
+
 #[derive(Deserialize)]
 pub struct ModelsQuery {
     #[serde(default)]

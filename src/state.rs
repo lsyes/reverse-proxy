@@ -6,8 +6,8 @@ use crate::credits::{
 use crate::error::ApiError;
 pub use crate::store::now_ms;
 use crate::store::{
-    decode_jwt_claims, jwt_expires_at_ms, normalize_epoch_ms, Account, ApiKey, RequestRecord,
-    Settings, Store,
+    decode_jwt_claims, jwt_expires_at_ms, normalize_epoch_ms, Account, ApiKey, JwtClaims,
+    RequestRecord, Settings, Store,
 };
 use crate::upstream::{
     is_retryable, parse_upstream_error, CheckinError, CheckinOutcome, PackageKind, PageReq,
@@ -264,6 +264,153 @@ impl AppState {
             self.save_now().await;
         }
         removed
+    }
+
+    /// Resolve the friendly display name for a fresh login from the token
+    /// claims. The phone number is masked the same way the desktop shows it.
+    fn login_display_name(claims: Option<&JwtClaims>) -> String {
+        if let Some(c) = claims {
+            if let Some(raw) = c
+                .preferred_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
+                let local = if digits.len() == 13 && digits.starts_with("86") {
+                    &digits[2..]
+                } else {
+                    digits.as_str()
+                };
+                if local.len() == 11 {
+                    return format!("{}****{}", &local[..3], &local[7..]);
+                }
+                return raw.to_string();
+            }
+            if let Some(email) = c.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return email.to_string();
+            }
+        }
+        "WorkBuddy".into()
+    }
+
+    fn login_profile(accounts: &Value, uid: &str) -> (Option<String>, Option<String>) {
+        let data = accounts.get("data").unwrap_or(accounts);
+        let Some(list) = data
+            .get("allAccounts")
+            .or_else(|| data.get("accounts"))
+            .and_then(Value::as_array)
+        else {
+            return (None, None);
+        };
+        let matched = list
+            .iter()
+            .find(|a| !uid.is_empty() && a.get("uid").and_then(Value::as_str) == Some(uid))
+            .or_else(|| {
+                list.iter()
+                    .find(|a| a.get("lastLogin").and_then(Value::as_bool) == Some(true))
+            })
+            .or_else(|| list.first());
+        let Some(acc) = matched else {
+            return (None, None);
+        };
+        let name = acc
+            .get("nickname")
+            .or_else(|| acc.get("nickName"))
+            .or_else(|| acc.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let enterprise_id = acc
+            .get("enterpriseId")
+            .or_else(|| acc.get("enterprise_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        (name, enterprise_id)
+    }
+
+    /// Turn a successful web sign-in into a pool account. Existing accounts are
+    /// updated in place (same UID) so a re-login revives an invalidated entry
+    /// instead of creating a duplicate.
+    pub async fn login_account(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<i64>,
+        refresh_expires_in: Option<i64>,
+        enterprise_id: Option<String>,
+    ) -> Result<Account, ApiError> {
+        let token = access_token
+            .trim()
+            .trim_start_matches("Bearer ")
+            .trim()
+            .to_string();
+        if token.is_empty() {
+            return Err(ApiError::bad_request(
+                "login did not return an access token",
+            ));
+        }
+        let claims = decode_jwt_claims(&token);
+        let uid = claims
+            .as_ref()
+            .and_then(|c| c.sub.clone())
+            .unwrap_or_default();
+        let mut name = Self::login_display_name(claims.as_ref());
+        let mut enterprise = enterprise_id.filter(|s| !s.trim().is_empty());
+        if let Ok(accounts) = self.http.fetch_login_accounts(&token).await {
+            let (profile_name, profile_enterprise) = Self::login_profile(&accounts, &uid);
+            if let Some(v) = profile_name {
+                name = v;
+            }
+            if enterprise.is_none() {
+                enterprise = profile_enterprise;
+            }
+        }
+        if uid.is_empty() {
+            return Err(ApiError::bad_request(
+                "could not resolve account UID from the login token",
+            ));
+        }
+        let now = now_ms();
+        let expires_at = expires_in
+            .map(|s| now + s.saturating_mul(1000))
+            .or_else(|| claims.as_ref().and_then(|c| c.exp).map(normalize_epoch_ms));
+        let refresh_expires_at = refresh_expires_in.map(|s| now + s.saturating_mul(1000));
+        let mut acc = Account::new(name, token);
+        acc.uid = uid;
+        acc.refresh_token = refresh_token.filter(|s| !s.trim().is_empty());
+        acc.expires_at = expires_at;
+        acc.refresh_expires_at = refresh_expires_at;
+        acc.enterprise_id = enterprise;
+        let mut store = self.store.write().await;
+        if let Some(existing) = store
+            .accounts
+            .iter_mut()
+            .find(|a| !a.uid.is_empty() && a.uid == acc.uid)
+        {
+            existing.access_token = acc.access_token;
+            if acc.refresh_token.is_some() {
+                existing.refresh_token = acc.refresh_token;
+            }
+            existing.expires_at = acc.expires_at.or(existing.expires_at);
+            existing.refresh_expires_at = acc.refresh_expires_at.or(existing.refresh_expires_at);
+            if acc.enterprise_id.is_some() {
+                existing.enterprise_id = acc.enterprise_id;
+            }
+            existing.invalid = false;
+            existing.cooldown_until = None;
+            existing.last_error = None;
+            let out = existing.clone();
+            drop(store);
+            self.save_now().await;
+            Ok(out)
+        } else {
+            store.accounts.push(acc.clone());
+            drop(store);
+            self.save_now().await;
+            Ok(acc)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

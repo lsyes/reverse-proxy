@@ -41,6 +41,8 @@ pub struct ServerConfig {
 #[serde(default)]
 pub struct UpstreamConfig {
     pub endpoint: String,
+    /// Base URL of the WorkBuddy web login (QR/SMS sign-in) service.
+    pub login_endpoint: String,
     pub timeout_secs: u64,
     pub connect_timeout_secs: u64,
     pub user_agent: String,
@@ -79,6 +81,7 @@ impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
             endpoint: "https://copilot.tencent.com".into(),
+            login_endpoint: "https://www.workbuddy.cn".into(),
             timeout_secs: 600,
             connect_timeout_secs: 20,
             user_agent: "WorkBuddy/5.5.6 (CLI/2.137.1)".into(),

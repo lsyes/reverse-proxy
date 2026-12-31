@@ -183,14 +183,17 @@ export default function Dashboard({ info }: { info: Info }) {
           <div className="setup-copy">
             <h2>接入第一个账号</h2>
             <p>
-              可以导入本机 WorkBuddy 登录会话，也可以粘贴访问令牌。接入后，请求会自动在可用账号之间轮换。
+              可以直接扫码或使用手机验证码登录 WorkBuddy，也可以导入本机会话或粘贴访问令牌。接入后，请求会自动在可用账号之间轮换。
             </p>
           </div>
           <div className="setup-actions">
-            <Button variant="primary" icon="download" loading={importing} onClick={importLocal}>
+            <LinkButton href="#/accounts" variant="primary" icon="user">
+              扫码 / 短信登录
+            </LinkButton>
+            <Button icon="download" loading={importing} onClick={importLocal}>
               导入本机账号
             </Button>
-            <LinkButton href="#/accounts" variant="secondary">
+            <LinkButton href="#/accounts" variant="ghost">
               手动添加
             </LinkButton>
           </div>
@@ -399,7 +402,7 @@ export default function Dashboard({ info }: { info: Info }) {
               compact
               icon="accounts"
               title="暂无账号"
-              description="导入本机会话或手动添加访问令牌。"
+              description="扫码 / 短信登录、导入本机会话或手动添加访问令牌。"
             />
           ) : (
             <div className="account-mini-list">

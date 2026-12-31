@@ -48,11 +48,12 @@ make build
 ### 首次使用
 
 1. 打开 <http://127.0.0.1:8317/>，用终端打印的管理令牌登录（也可读取 `data/admin_token.txt`）。
-2. 在「运行概览」或「账号池」点击 **导入本机账号**，程序会读取：
+2. 在「账号池」点击 **扫码 / 短信登录**：可以直接用手机扫码打开 WorkBuddy 官方登录页，或输入手机号获取短信验证码。登录成功后令牌会直接写入账号池，**不需要登录 WorkBuddy 桌面端**。
+3. 也可以点击 **导入本机账号**，导入 WorkBuddy 桌面端的登录态：
    `~/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info`
    如果桌面端不在默认路径，可在「设置」里修改「本机认证文件」。
-3. 也可以手动添加账号：粘贴 accessToken（可选 refreshToken），UID 留空会自动从 JWT 解析。
-4. 在「接入密钥」新建客户端密钥，供其他 Agent 使用。
+4. 也可以手动添加账号：粘贴 accessToken（可选 refreshToken），UID 留空会自动从 JWT 解析。
+5. 在「接入密钥」新建客户端密钥，供其他 Agent 使用。
 
 ## 配置
 
@@ -192,6 +193,8 @@ export WORKBUDDY_API_KEY="sk-wb-..."
 
 后台每分钟检查一次令牌有效期，并在临期时刷新；同时按设置同步本机 WorkBuddy 登录态文件。代理刷新令牌后不会回写桌面端的登录文件，因此建议优先把桌面端和代理的令牌都保持可用；如果桌面端重新登录，代理会在下一次同步时采用更新的令牌。
 
+WorkBuddy 的 refresh token 是一次性轮换的：同一登录态被桌面端和代理同时持有/刷新时，后刷新的一方会被上游判定为令牌重放，返回 `12153 refresh token revoked` 并吊销整条令牌链。使用代理自带的扫码或短信登录后，建议退出桌面端（或至少不要同时让桌面端刷新同一账号），让代理成为唯一的续期方。
+
 ## 管理 API
 
 除 `/health` 与 `/admin/api/login` 外，`/admin/api/*` 需要管理令牌：
@@ -214,6 +217,11 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `GET` | `/admin/api/credits` | 账号池积分余额汇总与 72h 内到期列表 |
 | `POST` | `/admin/api/accounts/{id}/credits/refresh` | 强制刷新单账号积分快照 |
 | `POST` | `/admin/api/accounts/import-local` | 导入本机登录态 |
+| `POST` | `/admin/api/login/handoff/start` | 发起扫码/浏览器登录，返回官方登录页地址 |
+| `GET` | `/admin/api/login/handoff/poll?state=…` | 轮询扫码/浏览器登录结果 |
+| `POST` | `/admin/api/login/sms/start` | 创建手机号登录会话 |
+| `POST` | `/admin/api/login/sms/send` | 发送短信验证码 |
+| `POST` | `/admin/api/login/sms/verify` | 校验短信验证码并完成登录 |
 | `GET` | `/admin/api/models?refresh=1` | 模型目录（可强制刷新） |
 | `GET/POST` | `/admin/api/keys` | 列出 / 创建客户端密钥 |
 | `DELETE` | `/admin/api/keys/{id}` | 删除密钥 |
@@ -282,6 +290,9 @@ data/             运行数据（不提交到 git）
 **503 no_available_account**
 账号池为空，或所有账号都在冷却/失效。到「账号池」查看状态并测试连通性，必要时刷新或替换令牌。
 
+**12153 refresh token revoked**
+登录会话已被上游吊销（常见于代理和桌面端共用一个账号并分别刷新）。重新登录即可恢复：在「账号池」使用 **扫码 / 短信登录**，或在桌面端重新登录后导入本机账号。重复导入同一份旧 `workbuddy-desktop.info` 不会恢复。
+
 **上游 model not found**
 `model` 必须是「模型目录」中的上游模型 id（例如 `deepseek-v4.1-flash`），不能是 Claude/OpenAI 的模型名，除非该名称确实在上游目录中。
 
@@ -295,4 +306,3 @@ GPL-3.0-or-later（GNU General Public License v3.0 或更新版本），见 [LIC
 本项目为自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证（第 3 版或你选择的任何更新版本）条款重新分发和/或修改它。
 
 本程序基于“有用”的目的分发，但不提供任何担保，甚至不提供适销性或特定用途适用性的默示担保。详见 GNU 通用公共许可证。
-

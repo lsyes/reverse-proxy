@@ -3349,6 +3349,90 @@ tbody td:last-child {
   grid-column: 1 / -1;
 }
 
+/* ---------------------------------------------------------- login dialog */
+
+.login-modal-tabs {
+  margin-bottom: 18px;
+}
+
+.login-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.login-panel-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 240px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.login-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0 2px;
+}
+
+.login-qr img {
+  width: 248px;
+  height: 248px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #fff;
+}
+
+.login-qr-hint {
+  max-width: 360px;
+  margin: 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.login-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.login-sms-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.login-sms-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.login-sms-row .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.login-sms-submit {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.login-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 /* --------------------------------------------------------------- models */
 
 .catalog-strip {

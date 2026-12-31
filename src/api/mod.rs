@@ -78,6 +78,17 @@ pub fn router(state: SharedState) -> Router {
             "/admin/api/accounts/import-local",
             post(admin::import_local),
         )
+        .route(
+            "/admin/api/login/handoff/start",
+            post(admin::login_handoff_start),
+        )
+        .route(
+            "/admin/api/login/handoff/poll",
+            get(admin::login_handoff_poll),
+        )
+        .route("/admin/api/login/sms/start", post(admin::login_sms_start))
+        .route("/admin/api/login/sms/send", post(admin::login_sms_send))
+        .route("/admin/api/login/sms/verify", post(admin::login_sms_verify))
         .route("/admin/api/models", get(admin::list_models))
         .route(
             "/admin/api/keys",
