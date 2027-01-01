@@ -19,7 +19,7 @@ use crate::api::openai::{stream_error_message, ChatAggregate};
 use crate::conversation::ConversationIds;
 use crate::error::{ApiError, ApiResult};
 use crate::inband::{TextToolCall, TextToolCallScanner};
-use crate::sanitize::sanitize_chat_body;
+use crate::sanitize::{apply_chat_defaults, sanitize_chat_body};
 use crate::sse::{sse_event, SseBuffer};
 use crate::state::{now_ms, SharedState};
 use crate::store::{Account, RequestRecord};
@@ -104,6 +104,10 @@ pub async fn create(
                     latency_ms: started.elapsed().as_millis() as u64,
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    credit: None,
+                    cache_hit_tokens: 0,
+                    cache_miss_tokens: 0,
+                    cache_write_tokens: 0,
                     error: Some(e.message.clone()),
                 })
                 .await;
@@ -199,6 +203,8 @@ async fn response_impl(
     }
 
     let mut upstream_body = Value::Object(upstream_body);
+    let supports_reasoning = state.model_supports_reasoning(&model).await;
+    apply_chat_defaults(&mut upstream_body, supports_reasoning);
     let sanitized = sanitize_chat_body(&mut upstream_body);
     if !sanitized.is_noop() {
         tracing::debug!(
@@ -295,6 +301,7 @@ async fn response_impl(
     agg.recover_inband_tool_calls();
 
     let calls = calls_of(&agg, &custom_tools);
+    let metrics = crate::upstream::usage_metrics(agg.usage.as_ref());
     let usage = map_usage(agg.usage.as_ref());
     let output = output_items(&agg.reasoning, &agg.content, &calls);
     let mut history = history_prefix;
@@ -314,6 +321,10 @@ async fn response_impl(
             latency_ms: latency,
             prompt_tokens: prompt_tokens(agg.usage.as_ref()),
             completion_tokens: completion_tokens(agg.usage.as_ref()),
+            credit: metrics.credit,
+            cache_hit_tokens: metrics.cache_hit_tokens,
+            cache_miss_tokens: metrics.cache_miss_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
             error: None,
         })
         .await;
@@ -1213,6 +1224,29 @@ fn stream_body(
                         let Ok(v) = serde_json::from_str::<Value>(&data) else {
                             continue;
                         };
+                        if let Some(queue) = crate::upstream::parse_queue_error(&v) {
+                            let payload = json!({
+                                "type": "response.failed",
+                                "response": base_response(
+                                    &response_id,
+                                    &model,
+                                    created,
+                                    "failed",
+                                    json!([]),
+                                    map_usage(usage.as_ref()),
+                                    requested_effort,
+                                ),
+                                "error": {
+                                    "code": queue.code.to_string(),
+                                    "message": queue.message.clone(),
+                                    "retry_after": queue.retry_after,
+                                },
+                            });
+                            failed = Some(queue.message);
+                            yield Ok::<Bytes, std::io::Error>(event("response.failed", payload));
+                            completed = true;
+                            break;
+                        }
                         if let Some(message) = stream_error_message(&v) {
                             let payload = json!({
                                 "type": "response.failed",
@@ -1587,6 +1621,7 @@ fn stream_body(
         }
 
         let latency = started.elapsed().as_millis() as u64;
+        let metrics = crate::upstream::usage_metrics(usage.as_ref());
         state
             .record_request(RequestRecord {
                 at: now_ms(),
@@ -1599,6 +1634,10 @@ fn stream_body(
                 latency_ms: latency,
                 prompt_tokens: prompt_tokens(usage.as_ref()),
                 completion_tokens: completion_tokens(usage.as_ref()),
+                credit: metrics.credit,
+                cache_hit_tokens: metrics.cache_hit_tokens,
+                cache_miss_tokens: metrics.cache_miss_tokens,
+                cache_write_tokens: metrics.cache_write_tokens,
                 error: failed,
             })
             .await;

@@ -385,6 +385,22 @@ export default function Logs() {
                 <dt>输出 Token</dt>
                 <dd>{formatNumber(selected.completion_tokens)}</dd>
               </div>
+              {selected.credit != null ? (
+                <div>
+                  <dt>消耗额度</dt>
+                  <dd>{selected.credit}</dd>
+                </div>
+              ) : null}
+              {selected.cache_hit_tokens || selected.cache_miss_tokens || selected.cache_write_tokens ? (
+                <div>
+                  <dt>缓存 Token（命中/未命中/写入）</dt>
+                  <dd>
+                    {formatNumber(selected.cache_hit_tokens ?? 0)} /{" "}
+                    {formatNumber(selected.cache_miss_tokens ?? 0)} /{" "}
+                    {formatNumber(selected.cache_write_tokens ?? 0)}
+                  </dd>
+                </div>
+              ) : null}
             </dl>
 
             {selected.error ? (

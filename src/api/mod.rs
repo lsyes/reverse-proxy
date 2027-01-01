@@ -2,6 +2,7 @@ pub mod admin;
 pub mod anthropic;
 pub mod openai;
 pub mod responses;
+pub mod workbuddy;
 
 use crate::error::ApiError;
 use crate::state::SharedState;
@@ -49,6 +50,25 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/v1/workbuddy/queue/status", post(workbuddy::queue_status))
+        .route("/v1/workbuddy/queue/cancel", post(workbuddy::queue_cancel))
+        .route("/v1/workbuddy/chat/busy", post(workbuddy::chat_busy))
+        .route(
+            "/v1/workbuddy/chat/prediction",
+            post(workbuddy::chat_prediction),
+        )
+        .route(
+            "/v1/workbuddy/chat/decisions",
+            post(workbuddy::chat_decisions),
+        )
+        .route(
+            "/v1/workbuddy/feature-flags/check",
+            get(workbuddy::feature_flags_check),
+        )
+        .route(
+            "/v1/workbuddy/product-config/refresh",
+            post(workbuddy::product_config_refresh),
+        )
         .route("/admin/api/login", post(login))
         .route("/admin/api/overview", get(admin::overview))
         .route(
@@ -89,7 +109,19 @@ pub fn router(state: SharedState) -> Router {
         .route("/admin/api/login/sms/start", post(admin::login_sms_start))
         .route("/admin/api/login/sms/send", post(admin::login_sms_send))
         .route("/admin/api/login/sms/verify", post(admin::login_sms_verify))
+        .route(
+            "/admin/api/login/device",
+            post(workbuddy::admin_device_login),
+        )
         .route("/admin/api/models", get(admin::list_models))
+        .route(
+            "/admin/api/product-config",
+            get(workbuddy::admin_product_config),
+        )
+        .route(
+            "/admin/api/accounts/{id}/logout",
+            post(workbuddy::admin_logout),
+        )
         .route(
             "/admin/api/keys",
             get(admin::list_keys).post(admin::create_key),

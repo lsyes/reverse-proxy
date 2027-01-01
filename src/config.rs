@@ -50,6 +50,10 @@ pub struct UpstreamConfig {
     pub product_type: String,
     pub ide_type: String,
     pub ide_name: String,
+    /// `X-Client-Platform` / `X-Client-Product` values sent by the desktop
+    /// client's identity interceptor.
+    pub client_platform: String,
+    pub client_product: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -79,16 +83,25 @@ impl Default for ServerConfig {
 
 impl Default for UpstreamConfig {
     fn default() -> Self {
+        let platform = match std::env::consts::OS {
+            "macos" => "macos",
+            "windows" => "windows",
+            _ => "linux",
+        };
         Self {
             endpoint: "https://copilot.tencent.com".into(),
             login_endpoint: "https://www.workbuddy.cn".into(),
             timeout_secs: 600,
             connect_timeout_secs: 20,
-            user_agent: "WorkBuddy/5.5.6 (CLI/2.137.1)".into(),
-            product_version: "5.5.6".into(),
-            product_type: "WorkBuddy".into(),
+            // WorkBuddy Desktop 5.11.8 with its bundled CLI 2.176.0. The
+            // desktop builds `WorkBuddy/<app> WorkBuddy/<app> CLI/<cli>`.
+            user_agent: "WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0".into(),
+            product_version: "5.11.8".into(),
+            product_type: "SaaS".into(),
             ide_type: "WorkBuddy".into(),
             ide_name: "WorkBuddy".into(),
+            client_platform: platform.into(),
+            client_product: "workbuddy-desktop".into(),
         }
     }
 }
@@ -179,6 +192,14 @@ mod tests {
         assert!(cfg.rotation.strategy.is_none());
         assert!(cfg.rotation.sync_local_auth.is_none());
         assert_eq!(cfg.server.bind, "127.0.0.1:8317");
+        // The defaults must look like the WorkBuddy 5.11.8 desktop client.
+        assert_eq!(cfg.upstream.product_version, "5.11.8");
+        assert_eq!(cfg.upstream.product_type, "SaaS");
+        assert_eq!(
+            cfg.upstream.user_agent,
+            "WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0"
+        );
+        assert_eq!(cfg.upstream.client_product, "workbuddy-desktop");
     }
 
     #[test]

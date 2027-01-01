@@ -53,6 +53,22 @@ pub struct ConversationIds {
     pub request_id: String,
     /// Id of the message itself; mirrors `X-Request-ID`.
     pub message_id: String,
+    /// Optional request-scoped headers the official client only sends for
+    /// compaction, subagent or continuation requests. They are forwarded when
+    /// the caller supplied them and never synthesized for ordinary chats.
+    pub root_request_id: Option<String>,
+    pub parent_conversation_id: Option<String>,
+    pub compaction: Option<String>,
+    pub context_compacted: Option<String>,
+    pub agent_purpose: Option<String>,
+    pub agent_runtime: Option<String>,
+    pub agent_type: Option<String>,
+    pub agent_intent: Option<String>,
+    /// One trace per client request. Retries of the same request reuse it so
+    /// the gateway can follow the attempt chain like the desktop client does.
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: String,
 }
 
 impl ConversationIds {
@@ -69,6 +85,17 @@ impl ConversationIds {
             conversation_id,
             request_id,
             message_id,
+            root_request_id: header_value(headers, "x-root-request-id"),
+            parent_conversation_id: header_value(headers, "x-parent-conversation-id"),
+            compaction: header_value(headers, "x-compaction"),
+            context_compacted: header_value(headers, "x-context-compacted"),
+            agent_purpose: header_value(headers, "x-agent-purpose"),
+            agent_runtime: header_value(headers, "x-agent-runtime"),
+            agent_type: header_value(headers, "x-agent-type"),
+            agent_intent: header_value(headers, "x-agent-intent"),
+            trace_id: fresh_trace_id(),
+            span_id: fresh_span_id(),
+            parent_span_id: fresh_span_id(),
         }
     }
 
@@ -79,7 +106,31 @@ impl ConversationIds {
             conversation_id: fresh_uuid(),
             message_id: request_id.clone(),
             request_id,
+            root_request_id: None,
+            parent_conversation_id: None,
+            compaction: None,
+            context_compacted: None,
+            agent_purpose: None,
+            agent_runtime: None,
+            agent_type: None,
+            agent_intent: None,
+            trace_id: fresh_trace_id(),
+            span_id: fresh_span_id(),
+            parent_span_id: fresh_span_id(),
         }
+    }
+
+    /// W3C trace-context header value (`00-<trace>-<span>-01`).
+    pub fn traceparent(&self) -> String {
+        format!("00-{}-{}-01", self.trace_id, self.span_id)
+    }
+
+    /// Zipkin B3 single header value (`<trace>-<span>-1-<parent>`).
+    pub fn b3(&self) -> String {
+        format!(
+            "{}-{}-1-{}",
+            self.trace_id, self.span_id, self.parent_span_id
+        )
     }
 }
 
@@ -110,6 +161,14 @@ fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
 
 fn fresh_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+fn fresh_trace_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn fresh_span_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
 }
 
 /// Deterministic UUID-shaped id derived from a client session key.
@@ -163,6 +222,56 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn optional_compaction_and_trace_headers_are_parsed() {
+        let ids = ConversationIds::from_request(
+            &headers(&[
+                ("x-root-request-id", "root-1"),
+                ("x-parent-conversation-id", "parent-1"),
+                ("x-compaction", "auto"),
+                ("x-context-compacted", "true"),
+                ("x-agent-purpose", "compaction"),
+                ("x-agent-runtime", "cloud-agent"),
+                ("x-agent-type", "compaction"),
+                ("x-agent-intent", "ask"),
+            ]),
+            &json!({}),
+        );
+        assert_eq!(ids.root_request_id.as_deref(), Some("root-1"));
+        assert_eq!(ids.parent_conversation_id.as_deref(), Some("parent-1"));
+        assert_eq!(ids.compaction.as_deref(), Some("auto"));
+        assert_eq!(ids.context_compacted.as_deref(), Some("true"));
+        assert_eq!(ids.agent_purpose.as_deref(), Some("compaction"));
+        assert_eq!(ids.agent_runtime.as_deref(), Some("cloud-agent"));
+        assert_eq!(ids.agent_type.as_deref(), Some("compaction"));
+        assert_eq!(ids.agent_intent.as_deref(), Some("ask"));
+        // Span and trace ids have the shapes W3C / B3 expect.
+        assert_eq!(ids.trace_id.len(), 32);
+        assert_eq!(ids.span_id.len(), 16);
+        assert_eq!(ids.parent_span_id.len(), 16);
+        assert!(ids
+            .traceparent()
+            .starts_with(&format!("00-{}-", ids.trace_id)));
+        assert!(ids
+            .b3()
+            .starts_with(&format!("{}-{}-1-", ids.trace_id, ids.span_id)));
+    }
+
+    #[test]
+    fn ordinary_requests_do_not_invent_compaction_headers() {
+        let ids = ConversationIds::from_request(&HeaderMap::new(), &json!({}));
+        assert!(ids.root_request_id.is_none());
+        assert!(ids.parent_conversation_id.is_none());
+        assert!(ids.compaction.is_none());
+        assert!(ids.context_compacted.is_none());
+        assert!(ids.agent_purpose.is_none());
+        assert!(ids.agent_runtime.is_none());
+        assert!(ids.agent_type.is_none());
+        assert!(ids.agent_intent.is_none());
+        assert_eq!(ids.trace_id.len(), 32);
+        assert_eq!(ids.span_id.len(), 16);
     }
 
     #[test]

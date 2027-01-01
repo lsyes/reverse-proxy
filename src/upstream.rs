@@ -79,11 +79,154 @@ impl UpstreamClient {
         endpoint.trim_end_matches('/').to_string()
     }
 
+    /// Identity headers every request from the official desktop client carries
+    /// (the `client-identity` / `User-AgentHttpInterceptor` pair).
+    fn client_identity(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("X-Product", &self.cfg.product_type)
+            .header("X-Product-Version", &self.cfg.product_version)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
+            .header("X-IDE-Type", &self.cfg.ide_type)
+            .header("X-IDE-Name", &self.cfg.ide_name)
+            .header("X-IDE-Version", &self.cfg.product_version)
+            .header("User-Agent", &self.cfg.user_agent)
+    }
+
+    /// The gateway header set (`applyGatewayHeaders`): conversation ids,
+    /// agent purpose/runtime, private-data flag and W3C/B3 tracing.
+    fn gateway_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        model: &str,
+        conversation: &ConversationIds,
+    ) -> reqwest::RequestBuilder {
+        let req = self
+            .client_identity(req)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("X-Model-ID", model)
+            .header("X-Request-ID", &conversation.message_id)
+            .header(
+                "X-Agent-Intent",
+                conversation.agent_intent.as_deref().unwrap_or("craft"),
+            )
+            .header(
+                "X-Agent-Type",
+                conversation.agent_type.as_deref().unwrap_or("main"),
+            )
+            .header(
+                "X-Agent-Purpose",
+                conversation
+                    .agent_purpose
+                    .as_deref()
+                    .unwrap_or("conversation"),
+            )
+            .header(
+                "X-Agent-Runtime",
+                conversation
+                    .agent_runtime
+                    .as_deref()
+                    .unwrap_or("local-agent"),
+            )
+            .header("X-Private-Data", "true")
+            .header("X-CodeBuddy-Request", "1")
+            .header("traceparent", conversation.traceparent())
+            .header("b3", conversation.b3())
+            .header("X-B3-TraceId", &conversation.trace_id)
+            .header("X-B3-SpanId", &conversation.span_id)
+            .header("X-B3-ParentSpanId", &conversation.parent_span_id)
+            .header("X-B3-Sampled", "1")
+            .header("X-Trace-ID", &conversation.trace_id)
+            .header("X-Conversation-ID", &conversation.conversation_id)
+            .header("X-Conversation-Request-ID", &conversation.request_id)
+            .header("X-Conversation-Message-ID", &conversation.message_id);
+        let mut req = req;
+        if let Some(value) = &conversation.root_request_id {
+            req = req.header("X-Root-Request-ID", value);
+        }
+        if let Some(value) = &conversation.parent_conversation_id {
+            req = req.header("X-Parent-Conversation-ID", value);
+        }
+        if let Some(value) = &conversation.compaction {
+            req = req.header("X-Compaction", value);
+        }
+        if let Some(value) = &conversation.context_compacted {
+            req = req.header("X-Context-Compacted", value);
+        }
+        req
+    }
+
+    /// Send an authenticated JSON request to any `/v2` or `/v3` upstream
+    /// endpoint with the same identity header set the official client uses.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authed_json(
+        &self,
+        method: Method,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
+        path: &str,
+        query: &[(String, String)],
+        conversation: Option<&ConversationIds>,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value)> {
+        let url = format!("{}{}", Self::base(endpoint), path);
+        let mut req = self
+            .http
+            .request(method, &url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("X-Agent-Intent", "craft")
+            .header("X-Agent-Purpose", "conversation")
+            .header("X-Agent-Runtime", "local-agent")
+            .header("X-Private-Data", "true");
+        req = self.client_identity(req);
+        if !uid.is_empty() {
+            req = req.header("X-User-Id", uid);
+        }
+        if let Some(eid) = enterprise_id.filter(|s| !s.trim().is_empty()) {
+            req = req
+                .header("X-Enterprise-Id", eid)
+                .header("X-Tenant-Id", eid);
+        }
+        if let Some(domain) = domain.filter(|s| !s.trim().is_empty()) {
+            req = req.header("X-Domain", domain);
+        }
+        if let Some(conversation) = conversation {
+            req = req
+                .header("X-Conversation-ID", &conversation.conversation_id)
+                .header("X-Conversation-Request-ID", &conversation.request_id)
+                .header("X-Conversation-Message-ID", &conversation.message_id);
+        }
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        req = match body {
+            Some(body) => req.header("Content-Type", "application/json").json(body),
+            None => req,
+        };
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("sending upstream request {path}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let value = serde_json::from_str::<Value>(&text)
+            .unwrap_or_else(|_| serde_json::json!({"code": -1, "msg": truncate(&text, 300)}));
+        Ok((status, value))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn chat(
         &self,
         endpoint: &str,
         token: &str,
         uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
         model: &str,
         body: &Value,
         conversation: &ConversationIds,
@@ -94,27 +237,20 @@ impl UpstreamClient {
             .post(&url)
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("X-Model-ID", model)
-            .header("X-Request-ID", &conversation.message_id)
-            .header("X-Product", &self.cfg.product_type)
-            .header("X-Agent-Intent", "craft")
-            .header("X-Agent-Type", "main")
-            .header("X-CodeBuddy-Request", "1")
-            .header("X-Product-Version", &self.cfg.product_version)
-            .header("X-IDE-Type", &self.cfg.ide_type)
-            .header("X-IDE-Name", &self.cfg.ide_name)
-            .header("X-IDE-Version", &self.cfg.product_version)
-            .header("User-Agent", &self.cfg.user_agent)
-            .json(body);
+            .header("Accept", "text/event-stream");
+        req = self.gateway_headers(req, model, conversation);
+        req = req.json(body);
         if !uid.is_empty() {
             req = req.header("X-User-Id", uid);
         }
-        req = req
-            .header("X-Conversation-ID", &conversation.conversation_id)
-            .header("X-Conversation-Request-ID", &conversation.request_id)
-            .header("X-Conversation-Message-ID", &conversation.message_id);
+        if let Some(eid) = enterprise_id.filter(|s| !s.trim().is_empty()) {
+            req = req
+                .header("X-Enterprise-Id", eid)
+                .header("X-Tenant-Id", eid);
+        }
+        if let Some(domain) = domain.filter(|s| !s.trim().is_empty()) {
+            req = req.header("X-Domain", domain);
+        }
         req.send().await.context("sending upstream chat request")
     }
 
@@ -128,6 +264,10 @@ impl UpstreamClient {
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header("User-Agent", &self.cfg.user_agent)
+            .header("X-Product", &self.cfg.product_type)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
             .json(&serde_json::json!({}))
             .send()
             .await
@@ -355,6 +495,9 @@ impl UpstreamClient {
             .header("X-IDE-Type", &self.cfg.ide_type)
             .header("X-IDE-Name", &self.cfg.ide_name)
             .header("X-IDE-Version", &self.cfg.product_version)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
             .header("User-Agent", &self.cfg.user_agent)
     }
 
@@ -484,6 +627,9 @@ impl UpstreamClient {
             .header("X-IDE-Type", &self.cfg.ide_type)
             .header("X-IDE-Name", &self.cfg.ide_name)
             .header("X-IDE-Version", &self.cfg.product_version)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
             .header("X-No-User-Id", "true")
             .header("X-No-Enterprise-Id", "true")
             .header("X-No-Department-Info", "true")
@@ -523,6 +669,9 @@ impl UpstreamClient {
             .header("X-IDE-Type", &self.cfg.ide_type)
             .header("X-IDE-Name", &self.cfg.ide_name)
             .header("X-IDE-Version", &self.cfg.product_version)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
             .header("User-Agent", &self.cfg.user_agent);
         if !uid.is_empty() {
             req = req.header("X-User-Id", uid);
@@ -535,6 +684,390 @@ impl UpstreamClient {
         }
         serde_json::from_str(&text)
             .with_context(|| format!("models response is not json: {}", truncate(&text, 300)))
+    }
+
+    /// Fetch the remote WorkBuddy product configuration (`GET /v3/config`).
+    ///
+    /// This is the document the official desktop client merges over its
+    /// bundled catalogue: model `reasoning` blocks, `contextWindow`, tags and
+    /// product features all come from here.
+    pub async fn product_config(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        repos: &[String],
+    ) -> Result<Value> {
+        let query: Vec<(String, String)> = repos
+            .iter()
+            .map(|repo| ("repos[]".to_string(), repo.clone()))
+            .collect();
+        let (status, v) = self
+            .authed_json(
+                Method::GET,
+                endpoint,
+                token,
+                uid,
+                None,
+                None,
+                "/v3/config",
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "product config HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        Ok(v)
+    }
+
+    /// Query one WorkBuddy feature flag (`GET /v2/feature-flag/api/feature-flags/check`).
+    pub async fn feature_flag_check(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        ename: &str,
+        custom_value: Option<&str>,
+    ) -> Result<bool> {
+        let mut query = vec![("ename".to_string(), ename.to_string())];
+        if let Some(value) = custom_value.filter(|s| !s.is_empty()) {
+            query.push(("custom_value".to_string(), value.to_string()));
+        }
+        let (status, v) = self
+            .authed_json(
+                Method::GET,
+                endpoint,
+                token,
+                uid,
+                None,
+                None,
+                "/v2/feature-flag/api/feature-flags/check",
+                &query,
+                None,
+                None,
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "feature flag HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        Ok(v.get("data")
+            .and_then(|d| d.get("hit"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// `POST /v2/chat/queue/status`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn queue_status(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
+        model: &str,
+        conversation: &ConversationIds,
+    ) -> Result<Value> {
+        let body = serde_json::json!({"model": model});
+        let (status, v) = self
+            .authed_json(
+                Method::POST,
+                endpoint,
+                token,
+                uid,
+                enterprise_id,
+                domain,
+                "/v2/chat/queue/status",
+                &[],
+                Some(conversation),
+                Some(&body),
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "queue status HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        if v.get("code").map(value_i64).unwrap_or(-1) != 0 {
+            anyhow::bail!("queue status error: {}", truncate(&v.to_string(), 400));
+        }
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// `POST /v2/chat/queue/cancel`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn queue_cancel(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
+        model: &str,
+        conversation: &ConversationIds,
+    ) -> Result<Value> {
+        let body = serde_json::json!({"model": model});
+        let (status, v) = self
+            .authed_json(
+                Method::POST,
+                endpoint,
+                token,
+                uid,
+                enterprise_id,
+                domain,
+                "/v2/chat/queue/cancel",
+                &[],
+                Some(conversation),
+                Some(&body),
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "queue cancel HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        Ok(v)
+    }
+
+    /// `POST /v2/chat/busy` — model busy levels for a batch of model ids.
+    pub async fn chat_busy(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        models: &[String],
+    ) -> Result<Value> {
+        let body = serde_json::json!({"models": models});
+        let (status, v) = self
+            .authed_json(
+                Method::POST,
+                endpoint,
+                token,
+                uid,
+                None,
+                None,
+                "/v2/chat/busy",
+                &[],
+                None,
+                Some(&body),
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "chat busy HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        Ok(v.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
+    }
+
+    /// `POST /v2/chat/prediction` — predicted credit usage for the first round.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_prediction(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
+        body: &Value,
+        conversation: &ConversationIds,
+    ) -> Result<Value> {
+        let (status, v) = self
+            .authed_json(
+                Method::POST,
+                endpoint,
+                token,
+                uid,
+                enterprise_id,
+                domain,
+                "/v2/chat/prediction",
+                &[],
+                Some(conversation),
+                Some(body),
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "prediction HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        if v.get("code").map(value_i64).unwrap_or(-1) != 0 {
+            anyhow::bail!("prediction error: {}", truncate(&v.to_string(), 400));
+        }
+        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// `POST /v2/chat/decisions` — structured predicate/choice/score questions.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_decisions(
+        &self,
+        endpoint: &str,
+        token: &str,
+        uid: &str,
+        enterprise_id: Option<&str>,
+        domain: Option<&str>,
+        body: &Value,
+        conversation: &ConversationIds,
+    ) -> Result<Value> {
+        let (status, v) = self
+            .authed_json(
+                Method::POST,
+                endpoint,
+                token,
+                uid,
+                enterprise_id,
+                domain,
+                "/v2/chat/decisions",
+                &[],
+                Some(conversation),
+                Some(body),
+            )
+            .await?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "decisions HTTP {}: {}",
+                status.as_u16(),
+                truncate(&v.to_string(), 400)
+            );
+        }
+        if let Some(code) = v.get("code").map(value_i64) {
+            if code != 0 {
+                anyhow::bail!("decisions error: {}", truncate(&v.to_string(), 400));
+            }
+        }
+        Ok(v)
+    }
+
+    /// `POST /v2/plugin/auth/logout` — revoke the server-side session.
+    pub async fn plugin_logout(&self, refresh_token: &str) -> Result<Value> {
+        let endpoint = self.cfg.endpoint.trim_end_matches('/');
+        let resp = self
+            .http
+            .post(format!("{endpoint}/v2/plugin/auth/logout"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("X-Refresh-Token", refresh_token)
+            .header("X-Auth-Refresh-Source", "plugin")
+            .header("X-No-Authorization", "true")
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .header("X-Product-Version", &self.cfg.product_version)
+            .header("X-Product", &self.cfg.product_type)
+            .header("X-IDE-Type", &self.cfg.ide_type)
+            .header("X-IDE-Name", &self.cfg.ide_name)
+            .header("X-IDE-Version", &self.cfg.product_version)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
+            .header("User-Agent", &self.cfg.user_agent)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .context("revoking upstream session")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("logout HTTP {}: {}", status.as_u16(), truncate(&text, 300));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// `POST /v2/plugin/device/auth/code` — browser one-time login code.
+    ///
+    /// Returns `{deviceCode, expiresIn}` plus the `/console/client-login` URL
+    /// the desktop opens. The login page hands the session back to whichever
+    /// desktop process requested the code, so this is only useful paired with
+    /// the existing handoff/state flow in the console.
+    pub async fn device_auth_code(&self, target: &str) -> Result<Value> {
+        let endpoint = self.cfg.endpoint.trim_end_matches('/');
+        let resp = self
+            .http
+            .post(format!("{endpoint}/v2/plugin/device/auth/code"))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("X-No-Authorization", "true")
+            .header("X-No-User-Id", "true")
+            .header("X-No-Enterprise-Id", "true")
+            .header("X-No-Department-Info", "true")
+            .header("X-Product-Version", &self.cfg.product_version)
+            .header("X-Product", &self.cfg.product_type)
+            .header("X-Client-Version", &self.cfg.product_version)
+            .header("X-Client-Platform", &self.cfg.client_platform)
+            .header("X-Client-Product", &self.cfg.client_product)
+            .header("X-IDE-Type", &self.cfg.ide_type)
+            .header("X-IDE-Name", &self.cfg.ide_name)
+            .header("X-IDE-Version", &self.cfg.product_version)
+            .header("User-Agent", &self.cfg.user_agent)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .context("requesting device login code")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!(
+                "device login HTTP {}: {}",
+                status.as_u16(),
+                truncate(&text, 300)
+            );
+        }
+        let v: Value = serde_json::from_str(&text).with_context(|| {
+            format!(
+                "device login response is not json: {}",
+                truncate(&text, 300)
+            )
+        })?;
+        if let Some(code) = v.get("code").and_then(value_to_code) {
+            if code != "0" {
+                anyhow::bail!(
+                    "device login error {}: {}",
+                    code,
+                    v.get("msg").and_then(Value::as_str).unwrap_or("unknown")
+                );
+            }
+        }
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let device_code = data
+            .get("deviceCode")
+            .or_else(|| data.get("device_code"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("device login response missing deviceCode"))?;
+        let mut base = self.cfg.login_endpoint.trim_end_matches('/').to_string();
+        if let Ok(url) = reqwest::Url::parse(&self.cfg.login_endpoint) {
+            base = url.origin().ascii_serialization();
+        }
+        let mut url = reqwest::Url::parse(&format!("{base}/console/client-login"))
+            .context("building client-login URL")?;
+        url.query_pairs_mut()
+            .append_pair("code", device_code)
+            .append_pair("target", target);
+        Ok(serde_json::json!({
+            "device_code": device_code,
+            "expires_in": data.get("expiresIn").or_else(|| data.get("expires_in")).cloned().unwrap_or(Value::Null),
+            "target": target,
+            "url": url.to_string(),
+            "raw": v,
+        }))
     }
 }
 
@@ -742,8 +1275,8 @@ impl UpstreamClient {
         let mut req = req
             .header("Authorization", format!("Bearer {token}"))
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("User-Agent", &self.cfg.user_agent);
+            .header("Accept", "application/json");
+        req = self.client_identity(req);
         if !uid.is_empty() {
             req = req.header("X-User-Id", uid);
         }
@@ -912,6 +1445,158 @@ impl UpstreamClient {
     }
 }
 
+/// A WorkBuddy capacity-queue rejection (6020/6021/6022).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueError {
+    pub code: i64,
+    pub message: String,
+    /// Seconds, normalized from the client's seconds-or-milliseconds field.
+    pub retry_after: Option<u64>,
+    pub data: Value,
+}
+
+impl QueueError {
+    pub fn into_api_error(self) -> crate::error::ApiError {
+        crate::error::ApiError::queue(self.code, self.message, self.retry_after, Some(self.data))
+    }
+}
+
+/// Normalize `retry_after`: the client treats a value below 1000 as seconds
+/// and anything larger as milliseconds.
+pub fn normalize_retry_after(value: &Value) -> Option<u64> {
+    let raw = value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let secs = if raw >= 1000.0 { raw / 1000.0 } else { raw };
+    Some(secs.ceil().max(1.0) as u64)
+}
+
+/// Recognize a capacity-queue business response. The client reads either a
+/// top-level `code` or `error.code` and takes the queue fields from
+/// `data[.data]`.
+pub fn parse_queue_error(body: &Value) -> Option<QueueError> {
+    let code = body
+        .get("code")
+        .and_then(value_to_code)
+        .or_else(|| {
+            body.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(value_to_code)
+        })
+        .and_then(|c| c.parse::<i64>().ok())?;
+    if !(6020..=6022).contains(&code) {
+        return None;
+    }
+    let data_value = body
+        .get("data")
+        .filter(|d| !d.is_null())
+        .cloned()
+        .or_else(|| {
+            body.get("error")
+                .and_then(|e| e.get("data"))
+                .filter(|d| !d.is_null())
+                .cloned()
+        });
+    // Some payloads wrap the queue object one level deeper (`data.data`).
+    let data = data_value
+        .as_ref()
+        .and_then(|d| d.get("data"))
+        .filter(|d| d.is_object())
+        .cloned()
+        .or(data_value)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let message = body
+        .get("msg")
+        .or_else(|| body.get("message"))
+        .or_else(|| body.get("error").and_then(|e| e.get("message")))
+        .and_then(Value::as_str)
+        .unwrap_or(match code {
+            6020 => "model capacity queue: waiting",
+            6021 => "model capacity queue is full",
+            _ => "user concurrency/quota limit reached",
+        })
+        .to_string();
+    let retry_after = data
+        .get("retry_after")
+        .or_else(|| data.get("retryAfter"))
+        .and_then(normalize_retry_after);
+    Some(QueueError {
+        code,
+        message,
+        retry_after,
+        data,
+    })
+}
+
+/// Usage fields the WorkBuddy 5.11.8 gateway adds on top of the standard
+/// prompt/completion counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UsageMetrics {
+    pub credit: Option<f64>,
+    pub cache_hit_tokens: u64,
+    pub cache_miss_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+fn u64_flexible(value: Option<&Value>) -> u64 {
+    let Some(value) = value else {
+        return 0;
+    };
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().map(|v| v.max(0) as u64))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .unwrap_or(0)
+}
+
+fn f64_flexible(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|v| v.is_finite())
+}
+
+/// Read `credit` and the prompt-cache counters from an upstream `usage` object.
+///
+/// The gateway has used both flat names (`prompt_cache_hit_tokens`) and
+/// details containers (`prompt_tokens_details.cached_tokens`,
+/// `inputTokensDetails`), so both shapes are accepted.
+pub fn usage_metrics(usage: Option<&Value>) -> UsageMetrics {
+    let Some(usage) = usage else {
+        return UsageMetrics::default();
+    };
+    // The gateway has used both `prompt_tokens_details` and
+    // `inputTokensDetails`, sometimes only one of them, so both are consulted.
+    let detail_objects: Vec<&Value> = ["prompt_tokens_details", "inputTokensDetails"]
+        .iter()
+        .filter_map(|key| usage.get(*key))
+        .collect();
+    let nested = |names: &[&str]| -> Option<&Value> {
+        names.iter().find_map(|name| {
+            usage
+                .get(*name)
+                .or_else(|| detail_objects.iter().find_map(|details| details.get(*name)))
+        })
+    };
+    let hit = nested(&[
+        "prompt_cache_hit_tokens",
+        "cache_hit_tokens",
+        "cached_tokens",
+    ]);
+    let miss = nested(&["prompt_cache_miss_tokens", "cache_miss_tokens"]);
+    let write = nested(&["prompt_cache_write_tokens", "cache_write_tokens"]);
+    UsageMetrics {
+        credit: f64_flexible(usage.get("credit")),
+        cache_hit_tokens: u64_flexible(hit),
+        cache_miss_tokens: u64_flexible(miss),
+        cache_write_tokens: u64_flexible(write),
+    }
+}
+
 pub fn parse_upstream_error(status: StatusCode, body: &str) -> (String, Option<String>) {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let code = v.get("code").and_then(value_to_code).or_else(|| {
@@ -1005,6 +1690,168 @@ mod tests {
         assert!(is_retryable(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(!is_retryable(StatusCode::BAD_REQUEST));
         assert!(!is_retryable(StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    fn detects_capacity_queue_codes_and_normalizes_retry_after() {
+        let waiting = serde_json::json!({
+            "code": 6020,
+            "msg": "queued",
+            "data": {
+                "model": "deepseek-v4.1-flash",
+                "queue_position": 3,
+                "queue_size": 20,
+                "estimated_wait": 12,
+                "retry_after": 5,
+                "client_user_type": "personal"
+            }
+        });
+        let err = parse_queue_error(&waiting).expect("queue error");
+        assert_eq!(err.code, 6020);
+        assert_eq!(err.retry_after, Some(5));
+        assert_eq!(err.data["queue_position"], 3);
+
+        let millis = serde_json::json!({"code": 6020, "data": {"retry_after": 2500}});
+        assert_eq!(parse_queue_error(&millis).unwrap().retry_after, Some(3));
+
+        let wrapped = serde_json::json!({"code": 6021, "data": {"data": {"queue_size": 50}}});
+        let full = parse_queue_error(&wrapped).expect("wrapped queue error");
+        assert_eq!(full.code, 6021);
+        assert_eq!(full.data["queue_size"], 50);
+
+        let limit = serde_json::json!({"error": {"code": "6022"}});
+        assert_eq!(parse_queue_error(&limit).unwrap().code, 6022);
+
+        let other = serde_json::json!({"code": 429, "msg": "rate limited"});
+        assert!(parse_queue_error(&other).is_none());
+    }
+
+    #[test]
+    fn extracts_credit_and_prompt_cache_usage() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "credit": 1.25,
+            "prompt_cache_hit_tokens": 60,
+            "prompt_cache_miss_tokens": 30,
+            "prompt_cache_write_tokens": 10
+        });
+        let metrics = usage_metrics(Some(&usage));
+        assert_eq!(metrics.credit, Some(1.25));
+        assert_eq!(metrics.cache_hit_tokens, 60);
+        assert_eq!(metrics.cache_miss_tokens, 30);
+        assert_eq!(metrics.cache_write_tokens, 10);
+
+        let details = serde_json::json!({
+            "prompt_tokens_details": {"cached_tokens": 7},
+            "inputTokensDetails": {"cache_write_tokens": 2},
+            "credit": "0.5"
+        });
+        let metrics = usage_metrics(Some(&details));
+        assert_eq!(metrics.credit, Some(0.5));
+        assert_eq!(metrics.cache_hit_tokens, 7);
+        assert_eq!(metrics.cache_write_tokens, 2);
+        assert_eq!(usage_metrics(None).credit, None);
+    }
+
+    #[tokio::test]
+    async fn chat_requests_carry_desktop_5_11_8_identity_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let cfg = UpstreamConfig {
+            endpoint: format!("http://{addr}"),
+            ..UpstreamConfig::default()
+        };
+        let client = UpstreamClient::new(cfg).expect("client");
+        let conversation = ConversationIds::from_request(
+            &{
+                let mut map = axum::http::HeaderMap::new();
+                map.insert("x-compaction", "auto".parse().unwrap());
+                map.insert("x-agent-purpose", "compaction".parse().unwrap());
+                map
+            },
+            &serde_json::json!({}),
+        );
+        let body = serde_json::json!({"model": "auto", "messages": []});
+        let resp = client
+            .chat(
+                &format!("http://{addr}"),
+                "token",
+                "uid-1",
+                Some("ent-1"),
+                Some("www.workbuddy.cn"),
+                "deepseek-v4.1-flash",
+                &body,
+                &conversation,
+            )
+            .await
+            .expect("chat request");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let raw = server.await.expect("server task");
+        let lower = raw.to_lowercase();
+        assert!(
+            lower.contains("user-agent: workbuddy/5.11.8 workbuddy/5.11.8 cli/2.176.0"),
+            "{raw}"
+        );
+        assert!(lower.contains("x-product: saas"), "{raw}");
+        assert!(lower.contains("x-product-version: 5.11.8"), "{raw}");
+        assert!(lower.contains("x-client-version: 5.11.8"), "{raw}");
+        assert!(lower.contains("x-client-platform: "), "{raw}");
+        assert!(
+            lower.contains("x-client-product: workbuddy-desktop"),
+            "{raw}"
+        );
+        assert!(lower.contains("x-agent-purpose: compaction"), "{raw}");
+        assert!(lower.contains("x-agent-runtime: local-agent"), "{raw}");
+        assert!(lower.contains("x-private-data: true"), "{raw}");
+        assert!(lower.contains("x-compaction: auto"), "{raw}");
+        assert!(lower.contains("x-enterprise-id: ent-1"), "{raw}");
+        assert!(lower.contains("x-domain: www.workbuddy.cn"), "{raw}");
+        assert!(lower.contains("traceparent: 00-"), "{raw}");
+        assert!(lower.contains("x-b3-traceid: "), "{raw}");
+        assert!(
+            lower.contains(&format!("x-b3-traceid: {}", conversation.trace_id)),
+            "{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_queue_business_error_is_recognized_before_transport_failure() {
+        // The gateway can answer HTTP 200 with a JSON queue envelope instead of
+        // an SSE stream; the state layer has to surface it as a retryable 429
+        // without rotating the account. This exercises the fast-fail shape.
+        let queue = serde_json::json!({"code": 6020, "msg": "queued", "data": {"retry_after": 2, "queue_position": 1}});
+        let parsed = parse_queue_error(&queue).expect("queue");
+        let err = parsed.into_api_error();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code.as_deref(), Some("6020"));
+        assert_eq!(err.retry_after(), Some(2));
     }
 
     #[test]

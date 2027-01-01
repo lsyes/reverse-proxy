@@ -228,12 +228,32 @@ curl -H "Authorization: Bearer $WB_ADMIN_TOKEN" http://127.0.0.1:8317/admin/api/
 | `GET/PUT` | `/admin/api/settings` | 读取 / 保存设置 |
 | `GET` | `/admin/api/logs` | 最近 100 条请求与总计 |
 | `GET` | `/admin/api/info` | 版本、监听地址、上游地址 |
+| `POST` | `/admin/api/login/device?target=/` | 申请浏览器一次性登录码，返回 `/console/client-login` 链接 |
+| `POST` | `/admin/api/accounts/{id}/logout` | 吊销该账号在上游的服务端会话（需要 refresh token） |
+| `GET` | `/admin/api/product-config` | 查看最近一次 `/v3/config` 与合并后的模型目录 |
 
 ## 每日签到与积分可见性（默认关闭/只读）
 
 - **每日签到**：`Settings.checkin_enabled` 默认 `false`，开启后后台每 10 分钟巡检一次，对可用账号查询 `checkin-activity-status`，未签到才调用 `daily-checkin`。同一账号每天最多一次真实领取（`1001` 也按已签处理），单账号最少间隔 `checkin_interval_secs`（默认 1800）。`1002` 记 `not_eligible`、`1003` 记 `ended` 并停止后台重试；401 先刷新令牌再重试一次。可在账号页手动「签到」排障。
 - **积分余额**：只读调用 `get-user-resource-summary` 与 paid/free packages 分页，按客户端口径分为套餐基础/套餐赠送/购买积分/平台奖励四组；任一来源失败保留上次快照并标 `stale`，不覆盖上一次成功数据。后台默认每 1800 秒刷新一次，设为 0 可完全关闭自动刷新。企业账号走 `get-enterprise-user-usage`（`limitNum=-1` 显示「不限量」）。
 - 配置示例见 `config.example.toml` 的 `[checkin]` 与 `[credits]`。
+
+## WorkBuddy 5.11.8 兼容层
+
+代理的上游请求已对齐 WorkBuddy 桌面端 5.11.8（内置 CLI 2.176.0）的真实形态：
+
+- 默认 UA 为 `WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0`，默认 `product_version = 5.11.8`，`X-Product = SaaS`（部署类型），并补齐 `X-Client-Version` / `X-Client-Platform` / `X-Client-Product`、`X-Agent-Purpose=conversation`、`X-Agent-Runtime=local-agent`、`X-Private-Data=true` 以及 `traceparent` / `b3` / `X-B3-*` / `X-Trace-ID` 链路追踪头；`X-Domain` / `X-Enterprise-Id` / `X-Tenant-Id` 取账号的登录域与企业信息（本机导入时自动带出）。
+- 聊天请求体补齐 `cache_retention=long`（调用方可用 `short` 覆盖）、`reasoning_summary=auto`（模型支持 reasoning 或带 `reasoning_effort` 时）、`extra_vars.initiator`（按最后一条消息推断）。`reasoning_effort` 只转发 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`none`，未知值丢弃。`stream_options` 仍主动删除（上游不接受，usage 在终帧自带）。
+- 容量队列错误 `6020/6021/6022` 不再被当成普通上游错误冷却/换号：直接返回 HTTP 429 + `Retry-After`，错误体带 `code`/`retry_after`/`data`，SSE 流内的队列帧同样映射；避免把排队中的请求打散到别的账号。
+- 模型目录拉取 `/v2/enterprises/personal/models` 后会 best-effort 合并 `GET /v3/config` 的 `models`（按 id，远端覆盖本地），补上 `reasoning`、`contextWindow`、`tags`、`url`/`api` 等元数据；结果在 `GET /admin/api/product-config` 可见。
+- 新增的卫星接口（与 `/v1` 同样的 API key 鉴权，失败不冷却账号）：
+  - `POST /v1/workbuddy/queue/status`、`POST /v1/workbuddy/queue/cancel`（body `{model}`）
+  - `POST /v1/workbuddy/chat/busy`（body `{models:[...]}`）
+  - `POST /v1/workbuddy/chat/prediction`（body 原样转发）
+  - `POST /v1/workbuddy/chat/decisions`（校验 input ≤ 32KB、payload ≤ 256KB、questions ≤ 128）
+  - `GET /v1/workbuddy/feature-flags/check?ename=...`
+  - `POST /v1/workbuddy/product-config/refresh`
+- `usage` 里的 `credit` 与 `prompt_cache_*` 字段会透传，并记录到调用日志（管理台日志详情显示「消耗额度」与「缓存 Token」）。
 
 ## 数据与安全
 
@@ -271,13 +291,16 @@ src/
     openai.rs    OpenAI 兼容接口
     responses.rs OpenAI Responses 兼容接口
     anthropic.rs Anthropic 兼容接口
+    workbuddy.rs WorkBuddy 5.11.8 卫星接口与登录扩展
     admin.rs     管理 API
 web/              React + Vite 管理台
-docs/             协议实现手册（docs/responses-api.md）
+docs/             协议实现手册（docs/responses-api.md、docs/workbuddy-api-5.11.8.md）
 data/             运行数据（不提交到 git）
 ```
 
 协议的完整实现手册（字段映射、工具桥接、事件序列、坑位清单、排障决策树、开源实现对照）见 [docs/responses-api.md](docs/responses-api.md)。
+
+WorkBuddy 5.11.8 上游接口调查（对话、队列、额度预估、繁忙度、产品配置、计费、登录等端点与请求头字段）见 [docs/workbuddy-api-5.11.8.md](docs/workbuddy-api-5.11.8.md)。
 
 ## 常见问题
 

@@ -38,6 +38,7 @@ fn account_dto(a: &Account, now: i64) -> Value {
         "checkin_skip_reason": a.checkin_skip_reason,
         // #2 read-only credit balance snapshot
         "enterprise_id": a.enterprise_id,
+        "domain": a.domain,
         "is_oversea": a.is_oversea,
         "credits_left": a.credits_left,
         "credits_total": a.credits_total,
@@ -112,6 +113,8 @@ pub struct AddAccount {
     #[serde(default)]
     pub enterprise_id: Option<String>,
     #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
     pub is_oversea: Option<bool>,
 }
 
@@ -140,6 +143,7 @@ pub async fn add_account(
             req.endpoint,
             req.weight,
             req.enterprise_id,
+            req.domain,
             req.is_oversea,
         )
         .await;
@@ -163,6 +167,8 @@ pub struct PatchAccount {
     #[serde(default)]
     pub enterprise_id: Option<String>,
     #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
     pub is_oversea: Option<bool>,
 }
 
@@ -182,6 +188,7 @@ pub async fn patch_account(
             req.access_token,
             req.refresh_token,
             req.enterprise_id,
+            req.domain,
             req.is_oversea,
         )
         .await
@@ -467,14 +474,23 @@ pub async fn login_sms_verify(
 #[derive(Deserialize)]
 pub struct ModelsQuery {
     #[serde(default)]
-    pub refresh: bool,
+    pub refresh: Option<String>,
+}
+
+fn query_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 pub async fn list_models(
     State(state): State<SharedState>,
     Query(q): Query<ModelsQuery>,
 ) -> Response {
-    if q.refresh {
+    if query_flag(q.refresh.as_deref()) {
         if let Err(e) = state.refresh_models().await {
             tracing::warn!("model refresh failed: {}", e.message);
         }
@@ -492,6 +508,14 @@ pub async fn list_models(
                 "supports_reasoning": m.get("supportsReasoning").cloned().unwrap_or(Value::Bool(true)),
                 "supports_images": m.get("supportsImages").cloned().unwrap_or(Value::Bool(true)),
                 "tags": m.get("tags").cloned().unwrap_or(Value::Array(vec![])),
+                "reasoning": m.get("reasoning").cloned().unwrap_or(Value::Null),
+                "only_reasoning": m.get("onlyReasoning").cloned().unwrap_or(Value::Bool(false)),
+                "context_window": m
+                    .get("contextWindow")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "url": m.get("url").cloned().unwrap_or(Value::Null),
+                "api": m.get("api").cloned().unwrap_or(Value::Null),
                 "description_zh": m.get("descriptionZh").cloned().unwrap_or(Value::Null),
                 "description_en": m.get("descriptionEn").cloned().unwrap_or(Value::Null),
             })
@@ -698,6 +722,15 @@ pub async fn info(State(state): State<SharedState>) -> Response {
             "openai": ["/v1/models", "/v1/chat/completions"],
             "responses": ["/v1/responses"],
             "anthropic": ["/v1/messages", "/v1/messages/count_tokens"],
+            "workbuddy": [
+                "/v1/workbuddy/queue/status",
+                "/v1/workbuddy/queue/cancel",
+                "/v1/workbuddy/chat/busy",
+                "/v1/workbuddy/chat/prediction",
+                "/v1/workbuddy/chat/decisions",
+                "/v1/workbuddy/feature-flags/check",
+                "/v1/workbuddy/product-config/refresh",
+            ],
         }
     }))
     .into_response()

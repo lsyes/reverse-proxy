@@ -46,6 +46,10 @@ pub struct Account {
     pub uid: String,
     #[serde(default)]
     pub enterprise_id: Option<String>,
+    /// Login domain (`auth.domain`, normally `www.workbuddy.cn`), sent as
+    /// `X-Domain`. Optional so old state files load unchanged.
+    #[serde(default)]
+    pub domain: Option<String>,
     #[serde(default)]
     pub is_oversea: bool,
     pub access_token: String,
@@ -131,6 +135,7 @@ impl Account {
                 .and_then(|c| c.sub.clone())
                 .unwrap_or_default(),
             enterprise_id: None,
+            domain: None,
             is_oversea: false,
             access_token,
             refresh_token: None,
@@ -184,6 +189,15 @@ impl Account {
 
     pub fn effective_endpoint<'a>(&'a self, default_endpoint: &'a str) -> &'a str {
         self.endpoint.as_deref().unwrap_or(default_endpoint)
+    }
+
+    /// Login domain sent as `X-Domain`. Falls back to the host of the
+    /// configured web login endpoint when the token file did not carry one.
+    pub fn effective_domain<'a>(&'a self, default_domain: &'a str) -> &'a str {
+        self.domain
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or(default_domain)
     }
 
     pub fn masked_token(&self) -> String {
@@ -278,6 +292,17 @@ pub struct RequestRecord {
     pub latency_ms: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// WorkBuddy's own credit charge for the request, when the upstream returned
+    /// one in `usage.credit`.
+    #[serde(default)]
+    pub credit: Option<f64>,
+    /// Prompt-cache counters from the 5.11.8 usage payload.
+    #[serde(default)]
+    pub cache_hit_tokens: u64,
+    #[serde(default)]
+    pub cache_miss_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub error: Option<String>,
 }
 
@@ -465,6 +490,10 @@ mod tests {
             latency_ms: 100,
             prompt_tokens: 10,
             completion_tokens: 5,
+            credit: None,
+            cache_hit_tokens: 0,
+            cache_miss_tokens: 0,
+            cache_write_tokens: 0,
             error: if ok { None } else { Some("boom".into()) },
         }
     }

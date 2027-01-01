@@ -10,8 +10,8 @@ use crate::store::{
     RequestRecord, Settings, Store,
 };
 use crate::upstream::{
-    is_retryable, parse_upstream_error, CheckinError, CheckinOutcome, PackageKind, PageReq,
-    UpstreamClient,
+    is_retryable, parse_queue_error, parse_upstream_error, CheckinError, CheckinOutcome,
+    PackageKind, PageReq, UpstreamClient,
 };
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
@@ -44,6 +44,9 @@ pub struct ModelCache {
     pub fetched_at: i64,
     pub models: Vec<Value>,
     pub error: Option<String>,
+    /// Product configuration and model metadata from `GET /v3/config`,
+    /// merged by model id into the personal catalogue.
+    pub remote_config: Option<Value>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -146,6 +149,15 @@ impl AppState {
         self.store.read().await.settings.clone()
     }
 
+    /// Host of the configured web login endpoint (`www.workbuddy.cn` by
+    /// default), sent as `X-Domain` when an account has no explicit domain.
+    pub fn login_domain(&self) -> String {
+        reqwest::Url::parse(&self.config.upstream.login_endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))
+            .unwrap_or_else(|| "www.workbuddy.cn".into())
+    }
+
     /// Resolve the model to send upstream. Requests may omit `model`; in that
     /// case the value configured in the admin UI is used (falling back to auto).
     pub async fn resolve_model(&self, requested: Option<&str>) -> String {
@@ -187,6 +199,7 @@ impl AppState {
         endpoint: Option<String>,
         weight: Option<u32>,
         enterprise_id: Option<String>,
+        domain: Option<String>,
         is_oversea: Option<bool>,
     ) -> Account {
         let mut acc = Account::new(name, access_token);
@@ -204,6 +217,9 @@ impl AppState {
         }
         if let Some(eid) = enterprise_id.filter(|v| !v.trim().is_empty()) {
             acc.enterprise_id = Some(eid);
+        }
+        if let Some(domain) = domain.filter(|v| !v.trim().is_empty()) {
+            acc.domain = Some(domain.trim().to_string());
         }
         if let Some(v) = is_oversea {
             acc.is_oversea = v;
@@ -236,6 +252,9 @@ impl AppState {
             }
             if acc.enterprise_id.is_some() {
                 existing.enterprise_id = acc.enterprise_id.clone();
+            }
+            if acc.domain.is_some() {
+                existing.domain = acc.domain.clone();
             }
             if is_oversea.is_some() {
                 existing.is_oversea = acc.is_oversea;
@@ -424,6 +443,7 @@ impl AppState {
         access_token: Option<String>,
         refresh_token: Option<String>,
         enterprise_id: Option<String>,
+        domain: Option<String>,
         is_oversea: Option<bool>,
     ) -> Option<Account> {
         let mut store = self.store.write().await;
@@ -475,6 +495,14 @@ impl AppState {
         if let Some(eid) = enterprise_id {
             let trimmed = eid.trim();
             acc.enterprise_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(domain) = domain {
+            let trimmed = domain.trim();
+            acc.domain = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())
@@ -667,6 +695,237 @@ impl AppState {
         list
     }
 
+    /// Resolve the account and endpoint for an interactive WorkBuddy helper
+    /// call (queue status/cancel, busy levels, prediction, decisions, config).
+    ///
+    /// Unlike chat rotation this picks a single available account and does not
+    /// cool it down on failure: these calls are advisory and a failure must
+    /// never evict a healthy account from the pool.
+    pub async fn helper_account(&self) -> Result<(Account, String), ApiError> {
+        let accounts = self.select_accounts(&HashSet::new()).await;
+        let Some(acc) = accounts.into_iter().next() else {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_account",
+                "no WorkBuddy account is currently available; add one in the admin UI",
+            ));
+        };
+        let acc = self.ensure_token(&acc).await?;
+        let endpoint = acc
+            .effective_endpoint(&self.config.upstream.endpoint)
+            .to_string();
+        Ok((acc, endpoint))
+    }
+
+    /// Middleware for the new satellite endpoints: retry once with a fresh
+    /// token on 401, since the helper path must not cool accounts down.
+    async fn with_helper_account<T, F, Fut>(&self, mut call: F) -> Result<T, ApiError>
+    where
+        F: FnMut(Account, String) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let (acc, endpoint) = self.helper_account().await?;
+        match call(acc.clone(), endpoint.clone()).await {
+            Ok(v) => Ok(v),
+            Err(first) => {
+                // Only a rejected token is worth refreshing and retrying; a
+                // queue/network error would just repeat the same call.
+                let first_text = format!("{first:#}");
+                let unauthorized = first_text.contains("401") || first_text.contains("403");
+                if !unauthorized || acc.refresh_token.is_none() {
+                    return Err(ApiError::upstream(
+                        StatusCode::BAD_GATEWAY,
+                        first_text,
+                        None,
+                    ));
+                }
+                let fresh = match self.refresh_account(&acc.id, true).await {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        return Err(ApiError::upstream(
+                            StatusCode::UNAUTHORIZED,
+                            format!("{first_text}; token refresh failed: {}", e.message),
+                            None,
+                        ))
+                    }
+                };
+                let endpoint = fresh
+                    .effective_endpoint(&self.config.upstream.endpoint)
+                    .to_string();
+                call(fresh, endpoint).await.map_err(|e| {
+                    ApiError::upstream(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{first_text}; retry failed: {e:#}"),
+                        None,
+                    )
+                })
+            }
+        }
+    }
+
+    pub async fn queue_status(
+        &self,
+        model: &str,
+        conversation: &ConversationIds,
+    ) -> Result<Value, ApiError> {
+        let domain = self.login_domain();
+        let conversation = conversation.clone();
+        self.with_helper_account(|acc, endpoint| {
+            let model = model.to_string();
+            let domain = domain.clone();
+            let conversation = conversation.clone();
+            async move {
+                self.http
+                    .queue_status(
+                        &endpoint,
+                        &acc.access_token,
+                        &acc.uid,
+                        acc.enterprise_id.as_deref(),
+                        Some(&domain),
+                        &model,
+                        &conversation,
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub async fn queue_cancel(
+        &self,
+        model: &str,
+        conversation: &ConversationIds,
+    ) -> Result<Value, ApiError> {
+        let domain = self.login_domain();
+        let conversation = conversation.clone();
+        self.with_helper_account(|acc, endpoint| {
+            let model = model.to_string();
+            let domain = domain.clone();
+            let conversation = conversation.clone();
+            async move {
+                self.http
+                    .queue_cancel(
+                        &endpoint,
+                        &acc.access_token,
+                        &acc.uid,
+                        acc.enterprise_id.as_deref(),
+                        Some(&domain),
+                        &model,
+                        &conversation,
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub async fn model_busy(&self, models: &[String]) -> Result<Value, ApiError> {
+        self.with_helper_account(|acc, endpoint| {
+            let models = models.to_vec();
+            async move {
+                self.http
+                    .chat_busy(&endpoint, &acc.access_token, &acc.uid, &models)
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub async fn credit_prediction(
+        &self,
+        body: &Value,
+        conversation: &ConversationIds,
+    ) -> Result<Value, ApiError> {
+        let domain = self.login_domain();
+        let conversation = conversation.clone();
+        self.with_helper_account(|acc, endpoint| {
+            let body = body.clone();
+            let domain = domain.clone();
+            let conversation = conversation.clone();
+            async move {
+                self.http
+                    .chat_prediction(
+                        &endpoint,
+                        &acc.access_token,
+                        &acc.uid,
+                        acc.enterprise_id.as_deref(),
+                        Some(&domain),
+                        &body,
+                        &conversation,
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub async fn chat_decisions(
+        &self,
+        body: &Value,
+        conversation: &ConversationIds,
+    ) -> Result<Value, ApiError> {
+        let domain = self.login_domain();
+        let conversation = conversation.clone();
+        self.with_helper_account(|acc, endpoint| {
+            let body = body.clone();
+            let domain = domain.clone();
+            let conversation = conversation.clone();
+            async move {
+                self.http
+                    .chat_decisions(
+                        &endpoint,
+                        &acc.access_token,
+                        &acc.uid,
+                        acc.enterprise_id.as_deref(),
+                        Some(&domain),
+                        &body,
+                        &conversation,
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub async fn feature_flag(
+        &self,
+        ename: &str,
+        custom_value: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let ename = ename.to_string();
+        let custom = custom_value.map(ToString::to_string);
+        self.with_helper_account(|acc, endpoint| {
+            let ename = ename.clone();
+            let custom = custom.clone();
+            async move {
+                self.http
+                    .feature_flag_check(
+                        &endpoint,
+                        &acc.access_token,
+                        &acc.uid,
+                        &ename,
+                        custom.as_deref(),
+                    )
+                    .await
+            }
+        })
+        .await
+    }
+
+    /// The cached `/v3/config` document plus the merged model catalogue.
+    pub async fn product_config(&self) -> Result<Value, ApiError> {
+        let cached = self.models.read().await.remote_config.clone();
+        if let Some(config) = cached {
+            let models = self.models.read().await.models.clone();
+            return Ok(json!({"config": config, "models": models}));
+        }
+        self.refresh_models().await?;
+        let cache = self.models.read().await;
+        let config = cache.remote_config.clone().unwrap_or(Value::Null);
+        let models = cache.models.clone();
+        Ok(json!({"config": config, "models": models}))
+    }
+
     // ------------------------------------------------------------------ chat
 
     pub async fn chat_with_rotation(
@@ -697,12 +956,16 @@ impl AppState {
                 .effective_endpoint(&self.config.upstream.endpoint)
                 .to_string();
             let started = std::time::Instant::now();
+            let default_domain = self.login_domain();
+            let domain = acc.effective_domain(&default_domain).to_string();
             let resp = match self
                 .http
                 .chat(
                     &endpoint,
                     &acc.access_token,
                     &acc.uid,
+                    acc.enterprise_id.as_deref(),
+                    Some(&domain),
                     model,
                     body,
                     conversation,
@@ -720,12 +983,62 @@ impl AppState {
             };
             let status = resp.status();
             if status.is_success() {
+                // The gateway may answer a capacity-queue rejection with HTTP
+                // 200 and a JSON body instead of an SSE stream. Detect that
+                // before the adapter treats it as a protocol error.
+                let is_sse = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains("text/event-stream"));
+                if !is_sse {
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    let body_bytes = resp.bytes().await.unwrap_or_default();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body_bytes) {
+                        if let Some(queue) = parse_queue_error(&v) {
+                            let retry_after = queue.retry_after.or(Some(5));
+                            let mut err = queue.into_api_error();
+                            if let Some(extra) = err.extra.as_mut() {
+                                extra.retry_after = retry_after;
+                            }
+                            return Err(err);
+                        }
+                    }
+                    let mut rebuilt = http::Response::new(body_bytes);
+                    *rebuilt.status_mut() = status;
+                    if let Some(ct) = content_type {
+                        if let Ok(value) = http::HeaderValue::from_str(&ct) {
+                            rebuilt.headers_mut().insert("content-type", value);
+                        }
+                    }
+                    let rebuilt: reqwest::Response = rebuilt.into();
+                    let latency = started.elapsed().as_millis() as u64;
+                    self.mark_success(&acc, latency, None).await;
+                    return Ok((acc, rebuilt));
+                }
                 let latency = started.elapsed().as_millis() as u64;
                 self.mark_success(&acc, latency, None).await;
                 return Ok((acc, resp));
             }
 
             let text = resp.text().await.unwrap_or_default();
+            // 6020/6021/6022 are capacity-queue states, not account failures:
+            // rotating to another account would scatter the queued request.
+            // Surface them as a retryable 429 instead of cooling the account.
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(queue) = parse_queue_error(&v) {
+                    let retry_after = queue.retry_after.or(Some(5));
+                    let mut err = queue.into_api_error();
+                    if let Some(extra) = err.extra.as_mut() {
+                        extra.retry_after = retry_after;
+                    }
+                    return Err(err);
+                }
+            }
             let (msg, code) = parse_upstream_error(status, &text);
             last_error = msg.clone();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -735,12 +1048,16 @@ impl AppState {
                         let endpoint = fresh
                             .effective_endpoint(&self.config.upstream.endpoint)
                             .to_string();
+                        let fresh_default = self.login_domain();
+                        let fresh_domain = fresh.effective_domain(&fresh_default).to_string();
                         if let Ok(r) = self
                             .http
                             .chat(
                                 &endpoint,
                                 &fresh.access_token,
                                 &fresh.uid,
+                                fresh.enterprise_id.as_deref(),
+                                Some(&fresh_domain),
                                 model,
                                 body,
                                 conversation,
@@ -780,6 +1097,7 @@ impl AppState {
                 kind: "upstream_error".into(),
                 code,
                 request_id: None,
+                extra: None,
             });
         }
         Err(ApiError::new(
@@ -816,11 +1134,11 @@ impl AppState {
             let endpoint = acc
                 .effective_endpoint(&self.config.upstream.endpoint)
                 .to_string();
-            match self
+            let fetched = self
                 .http
                 .fetch_models(&endpoint, &acc.access_token, &acc.uid)
-                .await
-            {
+                .await;
+            match fetched {
                 Ok(v) => {
                     let models = v
                         .get("data")
@@ -832,11 +1150,27 @@ impl AppState {
                         last_error = "upstream returned an empty model catalogue".into();
                         continue;
                     }
+                    // `/v2/enterprises/personal/models` lacks the rich metadata
+                    // (reasoning block, contextWindow, tags) the desktop gets
+                    // from `/v3/config`; merge it by model id when available.
+                    let remote = self
+                        .http
+                        .product_config(&endpoint, &acc.access_token, &acc.uid, &[])
+                        .await
+                        .ok()
+                        .and_then(|resp| resp.get("data").filter(|d| d.is_object()).cloned());
+                    let merged = match &remote {
+                        Some(config) => merge_product_models(models, config),
+                        None => models,
+                    };
                     let mut cache = self.models.write().await;
                     cache.fetched_at = now_ms();
-                    cache.models = models.clone();
+                    cache.models = merged.clone();
                     cache.error = None;
-                    return Ok(models);
+                    if remote.is_some() {
+                        cache.remote_config = remote;
+                    }
+                    return Ok(merged);
                 }
                 Err(e) => {
                     last_error = format!("{e:#}");
@@ -858,6 +1192,30 @@ impl AppState {
             return (cache.models, cache.error);
         }
         (fallback_models(), cache.error)
+    }
+
+    /// Whether the catalogue marks this model as reasoning-capable.
+    ///
+    /// `reasoning_summary: auto` is only attached to requests whose model can
+    /// reason (or whose caller explicitly picked an effort), mirroring the
+    /// official client's `enableThinking` gate.
+    pub async fn model_supports_reasoning(&self, model: &str) -> bool {
+        let (models, _) = self.models().await;
+        models
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+            .map(|m| {
+                m.get("supportsReasoning")
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        m.get("reasoning")
+                            .and_then(|r| r.get("effort"))
+                            .and_then(Value::as_str)
+                            .map(|e| !e.is_empty() && e != "none")
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
     }
 
     // ------------------------------------------------------------- local auth
@@ -898,6 +1256,12 @@ impl AppState {
             .get("refreshToken")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let domain = auth
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let expires_at = auth
             .get("expiresAt")
             .and_then(Value::as_i64)
@@ -914,6 +1278,7 @@ impl AppState {
             refresh_token: refresh,
             expires_at,
             refresh_expires_at,
+            domain,
         })
     }
 
@@ -958,6 +1323,9 @@ impl AppState {
             a.refresh_token = local.refresh_token;
             a.expires_at = local.expires_at;
             a.refresh_expires_at = local.refresh_expires_at;
+            if local.domain.is_some() {
+                a.domain = local.domain;
+            }
             a.invalid = false;
             a.cooldown_until = None;
             a.last_error = None;
@@ -971,6 +1339,7 @@ impl AppState {
         acc.refresh_token = local.refresh_token;
         acc.expires_at = local.expires_at.or(acc.expires_at);
         acc.refresh_expires_at = local.refresh_expires_at;
+        acc.domain = local.domain;
         store.accounts.push(acc.clone());
         drop(store);
         self.save_now().await;
@@ -1022,6 +1391,9 @@ impl AppState {
             a.access_token = local.access_token.clone();
             if local.refresh_token.is_some() {
                 a.refresh_token = local.refresh_token.clone();
+            }
+            if local.domain.is_some() {
+                a.domain = local.domain.clone();
             }
             a.expires_at = local.expires_at;
             a.refresh_expires_at = local.refresh_expires_at;
@@ -1751,6 +2123,7 @@ pub struct LocalAuth {
     pub refresh_token: Option<String>,
     pub expires_at: Option<i64>,
     pub refresh_expires_at: Option<i64>,
+    pub domain: Option<String>,
 }
 
 fn auth_freshness(
@@ -1967,6 +2340,49 @@ pub fn fallback_models() -> Vec<Value> {
         .collect()
 }
 
+/// Merge `models` from a `/v3/config` payload over the personal catalogue.
+///
+/// The official client merges by `id` and lets the remote fields override the
+/// local ones. The remote catalogue carries the richer metadata the personal
+/// endpoint omits (`reasoning`, `contextWindow`, `tags`, custom `url`/`api`),
+/// so a matched entry is the local object with every remote field written over
+/// it. Models only present locally are kept.
+pub fn merge_product_models(models: Vec<Value>, config: &Value) -> Vec<Value> {
+    let remote = config
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| config.get("availableModels").and_then(Value::as_array));
+    let Some(remote) = remote else {
+        return models;
+    };
+    let overlay: HashMap<&str, &Value> = remote
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(Value::as_str)?;
+            Some((id, m))
+        })
+        .collect();
+    models
+        .into_iter()
+        .map(|local| {
+            let Some(remote) = local
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| overlay.get(id))
+            else {
+                return local;
+            };
+            let mut merged = local.as_object().cloned().unwrap_or_default();
+            if let Some(remote) = remote.as_object() {
+                for (key, value) in remote {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(merged)
+        })
+        .collect()
+}
+
 impl AppState {
     pub async fn test_account(&self, id: &str) -> Result<(u64, String), ApiError> {
         let acc = self.account(id).await.ok_or_else(|| {
@@ -1984,12 +2400,16 @@ impl AppState {
         });
         let started = std::time::Instant::now();
         let conversation = ConversationIds::fresh();
+        let default_domain = self.login_domain();
+        let domain = acc.effective_domain(&default_domain).to_string();
         let resp = self
             .http
             .chat(
                 &endpoint,
                 &acc.access_token,
                 &acc.uid,
+                acc.enterprise_id.as_deref(),
+                Some(&domain),
                 "auto",
                 &body,
                 &conversation,
@@ -2089,6 +2509,31 @@ mod feature_tests {
         assert!(credits_due(&recent, &s, now));
         s.credits_refresh_interval_secs = 0;
         assert!(!credits_due(&acc, &s, now));
+    }
+
+    #[test]
+    fn merges_remote_product_config_models_by_id() {
+        let local = vec![
+            json!({"id": "deepseek-v4.1-flash", "name": "Local", "supportsToolCall": true}),
+            json!({"id": "local-only", "name": "Keep"}),
+        ];
+        let config = json!({
+            "models": [
+                {"id": "deepseek-v4.1-flash", "name": "Remote", "reasoning": {"effort": "high"}, "contextWindow": 1000000, "tags": ["craft"]},
+                {"id": "remote-only", "name": "Ignored"}
+            ]
+        });
+        let merged = merge_product_models(local, &config);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["name"], "Remote");
+        assert_eq!(merged[0]["reasoning"]["effort"], "high");
+        assert_eq!(merged[0]["contextWindow"], 1000000);
+        assert_eq!(merged[0]["supportsToolCall"], true);
+        assert_eq!(merged[1]["id"], "local-only");
+
+        // No remote models: local catalogue is returned unchanged.
+        let unchanged = merge_product_models(vec![json!({"id": "x"})], &json!({}));
+        assert_eq!(unchanged[0]["id"], "x");
     }
 
     #[test]

@@ -28,6 +28,7 @@ export interface Account {
   last_error: string | null;
   stats: AccountStats;
   enterprise_id?: string | null;
+  domain?: string | null;
   is_oversea?: boolean;
   checkin_last_at?: number | null;
   checkin_last_date?: string | null;
@@ -125,6 +126,10 @@ export interface RequestRecord {
   latency_ms: number;
   prompt_tokens: number;
   completion_tokens: number;
+  credit?: number | null;
+  cache_hit_tokens?: number;
+  cache_miss_tokens?: number;
+  cache_write_tokens?: number;
   error: string | null;
 }
 
@@ -190,6 +195,10 @@ export interface ModelInfo {
   tags: string[];
   description_zh: string | null;
   description_en: string | null;
+  reasoning?: unknown;
+  only_reasoning?: boolean;
+  url?: string | null;
+  api?: string | null;
 }
 
 export interface ApiKey {

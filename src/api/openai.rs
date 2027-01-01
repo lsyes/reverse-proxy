@@ -1,7 +1,7 @@
 use crate::conversation::ConversationIds;
 use crate::error::{ApiError, ApiResult};
 use crate::inband::{to_openai_tool_call, TextToolCall, TextToolCallScanner};
-use crate::sanitize::sanitize_chat_body;
+use crate::sanitize::{apply_chat_defaults, sanitize_chat_body};
 use crate::sse::SseBuffer;
 use crate::state::{now_ms, SharedState};
 use crate::store::{Account, RequestRecord};
@@ -111,6 +111,10 @@ pub async fn chat_completions(
                     latency_ms: started.elapsed().as_millis() as u64,
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    credit: None,
+                    cache_hit_tokens: 0,
+                    cache_miss_tokens: 0,
+                    cache_write_tokens: 0,
                     error: Some(e.message.clone()),
                 })
                 .await;
@@ -147,9 +151,12 @@ async fn chat_impl(
             .ok_or_else(|| ApiError::bad_request("invalid body"))?;
         uobj.insert("model".into(), Value::String(model.clone()));
         uobj.insert("stream".into(), Value::Bool(true));
-        // The upstream gateway only implements the streaming chat endpoint.
+        // The upstream gateway only implements the streaming chat endpoint and
+        // refuses `stream_options`; usage still arrives in the terminal frame.
         uobj.remove("stream_options");
     }
+    let supports_reasoning = state.model_supports_reasoning(&model).await;
+    apply_chat_defaults(&mut upstream_body, supports_reasoning);
 
     // Neutralize payload shapes the gateway refuses with a generic 11-128
     // "unapproved channel" rejection. Applied after the protocol fixes above so
@@ -243,6 +250,7 @@ async fn chat_impl(
         tracing::debug!(model = %model, "recovered in-band tool calls from upstream text");
     }
     let usage = agg.usage.clone();
+    let metrics = crate::upstream::usage_metrics(usage.as_ref());
     let out = agg.into_response(&model);
     let latency = started.elapsed().as_millis() as u64;
     state
@@ -265,6 +273,10 @@ async fn chat_impl(
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            credit: metrics.credit,
+            cache_hit_tokens: metrics.cache_hit_tokens,
+            cache_miss_tokens: metrics.cache_miss_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
             error: None,
         })
         .await;
@@ -343,6 +355,19 @@ fn openai_stream_body(
                         let Ok(v) = serde_json::from_str::<Value>(&data) else {
                             continue;
                         };
+                        if let Some(queue) = crate::upstream::parse_queue_error(&v) {
+                            let err = json!({
+                                "error": {
+                                    "message": queue.message,
+                                    "type": "rate_limit_error",
+                                    "code": queue.code.to_string(),
+                                    "retry_after": queue.retry_after,
+                                }
+                            });
+                            failed = Some(queue.message);
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from(format!("data: {err}\n\n")));
+                            continue;
+                        }
                         if let Some(msg) = stream_error_message(&v) {
                             let err = json!({"error": {"message": msg, "type": "upstream_error"}});
                             failed = Some(msg);
@@ -476,6 +501,7 @@ fn openai_stream_body(
             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
         }
         let latency = started.elapsed().as_millis() as u64;
+        let metrics = crate::upstream::usage_metrics(usage.as_ref());
         state.record_request(RequestRecord {
             at: now_ms(),
             model: model.clone(),
@@ -487,6 +513,10 @@ fn openai_stream_body(
             latency_ms: latency,
             prompt_tokens: usage.as_ref().and_then(|u| u.get("prompt_tokens")).and_then(Value::as_u64).unwrap_or(0),
             completion_tokens: usage.as_ref().and_then(|u| u.get("completion_tokens")).and_then(Value::as_u64).unwrap_or(0),
+            credit: metrics.credit,
+            cache_hit_tokens: metrics.cache_hit_tokens,
+            cache_miss_tokens: metrics.cache_miss_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
             error: failed,
         }).await;
     };
@@ -528,6 +558,9 @@ pub(crate) fn aggregate_sse_text(text: &str) -> Result<ChatAggregate, String> {
         let Ok(v) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
+        if let Some(queue) = crate::upstream::parse_queue_error(&v) {
+            return Err(queue.message);
+        }
         if let Some(message) = stream_error_message(&v) {
             return Err(message);
         }

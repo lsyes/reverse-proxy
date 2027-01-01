@@ -244,6 +244,99 @@ pub fn sanitize_chat_body(body: &mut Value) -> SanitizeReport {
     report
 }
 
+/// Add the request fields the WorkBuddy 5.11.8 desktop/CLI client always sends.
+///
+/// The proxy sits between third-party SDKs and the official gateway, so its
+/// outbound payloads are only as convincing as the fields present on the wire.
+/// These defaults mirror what the bundled CLI applies before dispatching a
+/// chat completion:
+///
+/// * `cache_retention: "long"` (the CLI's default unless prompt caching is
+///   explicitly disabled);
+/// * `reasoning_summary: "auto"` when thinking is enabled (the client enables
+///   it whenever the model supports reasoning or a reasoning effort is given);
+/// * `extra_vars.initiator`, inferred from the last message;
+/// * `reasoning_effort` normalized to the levels the gateway accepts.
+///
+/// `stream_options` is deliberately not added: the gateway rejects it, and
+/// this proxy always reads the terminal usage frame itself.
+///
+/// Existing caller values win, except malformed `reasoning_effort`, which is
+/// dropped instead of being forwarded to a gateway that would reject it.
+pub fn apply_chat_defaults(body: &mut Value, model_supports_reasoning: bool) -> bool {
+    const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "none"];
+    let Some(obj) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+
+    let mut effort: Option<String> = None;
+    if let Some(current) = obj.get("reasoning_effort") {
+        match current.as_str() {
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                if EFFORTS.contains(&normalized.as_str()) {
+                    if normalized != raw {
+                        obj.insert("reasoning_effort".into(), json!(normalized));
+                        changed = true;
+                    }
+                    effort = Some(normalized);
+                } else {
+                    obj.remove("reasoning_effort");
+                    changed = true;
+                }
+            }
+            None => {
+                obj.remove("reasoning_effort");
+                changed = true;
+            }
+        }
+    }
+
+    match obj.get("cache_retention").and_then(Value::as_str) {
+        Some("short") | Some("long") => {}
+        _ => {
+            obj.insert("cache_retention".into(), json!("long"));
+            changed = true;
+        }
+    }
+
+    let thinking_enabled =
+        effort.as_deref() != Some("none") && (effort.is_some() || model_supports_reasoning);
+    if thinking_enabled && obj.get("reasoning_summary").is_none() {
+        obj.insert("reasoning_summary".into(), json!("auto"));
+        changed = true;
+    }
+
+    let needs_extra_vars = match obj.get("extra_vars") {
+        None => true,
+        Some(Value::Object(_)) => false,
+        Some(_) => true,
+    };
+    if needs_extra_vars {
+        let initiator = match obj
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.last())
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+        {
+            Some("user") => "user",
+            _ => "agent",
+        };
+        let mut extra = obj
+            .get("extra_vars")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        extra.entry("initiator").or_insert_with(|| json!(initiator));
+        obj.insert("extra_vars".into(), Value::Object(extra));
+        changed = true;
+    }
+
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +414,53 @@ mod tests {
             b["messages"][0]["content"][1]["text"],
             json!("Nothing to change here.")
         );
+    }
+
+    #[test]
+    fn chat_defaults_mirror_cli_payload() {
+        let mut b = body(json!([
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "hi"}
+        ]));
+        b["model"] = json!("deepseek-v4.1-flash");
+        b["stream"] = json!(true);
+        assert!(apply_chat_defaults(&mut b, true));
+        assert_eq!(b["cache_retention"], "long");
+        assert_eq!(b["reasoning_summary"], "auto");
+        assert_eq!(b["extra_vars"]["initiator"], "user");
+        assert!(b.get("stream_options").is_none());
+
+        let mut explicit = body(json!([
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "after"}
+        ]));
+        explicit["cache_retention"] = json!("short");
+        explicit["reasoning_effort"] = json!("HIGH");
+        explicit["reasoning_summary"] = json!("concise");
+        explicit["extra_vars"] = json!({"growthEvent": "run", "initiator": "agent"});
+        assert!(apply_chat_defaults(&mut explicit, true));
+        assert_eq!(explicit["cache_retention"], "short");
+        assert_eq!(explicit["reasoning_effort"], "high");
+        assert_eq!(explicit["reasoning_summary"], "concise");
+        assert_eq!(explicit["extra_vars"]["initiator"], "agent");
+        // Already-normalized fields are not rewritten.
+        assert!(!apply_chat_defaults(&mut explicit, true));
+    }
+
+    #[test]
+    fn chat_defaults_drop_unknown_effort_and_gate_reasoning_summary() {
+        let mut b = body(json!([{"role": "user", "content": "hi"}]));
+        b["reasoning_effort"] = json!("turbo");
+        assert!(apply_chat_defaults(&mut b, false));
+        assert!(b.get("reasoning_effort").is_none());
+        // Non-reasoning model: no reasoning_summary, but cache/extra_vars still set.
+        assert!(b.get("reasoning_summary").is_none());
+        assert_eq!(b["extra_vars"]["initiator"], "user");
+
+        let mut none = body(json!([{"role": "user", "content": "hi"}]));
+        none["reasoning_effort"] = json!("none");
+        assert!(apply_chat_defaults(&mut none, true));
+        assert!(none.get("reasoning_summary").is_none());
     }
 
     #[test]

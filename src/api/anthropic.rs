@@ -1,7 +1,7 @@
 use crate::conversation::ConversationIds;
 use crate::error::{anthropic_error, ApiError, ApiResult};
 use crate::inband::{TextToolCall, TextToolCallScanner};
-use crate::sanitize::sanitize_chat_body;
+use crate::sanitize::{apply_chat_defaults, sanitize_chat_body};
 use crate::sse::{sse_event, SseBuffer};
 use crate::state::{now_ms, SharedState};
 use crate::store::RequestRecord;
@@ -57,6 +57,10 @@ pub async fn messages(
                     latency_ms: started.elapsed().as_millis() as u64,
                     prompt_tokens: 0,
                     completion_tokens: 0,
+                    credit: None,
+                    cache_hit_tokens: 0,
+                    cache_miss_tokens: 0,
+                    cache_write_tokens: 0,
                     error: Some(e.message.clone()),
                 })
                 .await;
@@ -107,6 +111,8 @@ async fn messages_impl(
         uobj.insert("model".into(), Value::String(model.clone()));
         uobj.insert("stream".into(), Value::Bool(true));
     }
+    let supports_reasoning = state.model_supports_reasoning(&model).await;
+    apply_chat_defaults(&mut openai_body, supports_reasoning);
     // Same gateway compatibility pass as the OpenAI route: a foreign agent's
     // system prompt reaches the upstream fastest through this endpoint too.
     let sanitized = sanitize_chat_body(&mut openai_body);
@@ -191,6 +197,7 @@ async fn messages_impl(
     // Anthropic client only reads `tool_use` blocks, so recover them first.
     agg.recover_inband_tool_calls();
     let usage = agg.usage.clone();
+    let metrics = crate::upstream::usage_metrics(usage.as_ref());
     let out = to_anthropic_response(&agg, &model, max_tokens, emit_thinking);
     let latency = started.elapsed().as_millis() as u64;
     state
@@ -213,6 +220,10 @@ async fn messages_impl(
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            credit: metrics.credit,
+            cache_hit_tokens: metrics.cache_hit_tokens,
+            cache_miss_tokens: metrics.cache_miss_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
             error: None,
         })
         .await;
@@ -275,6 +286,20 @@ fn anthropic_stream_body(
                             break;
                         }
                         let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+                        if let Some(queue) = crate::upstream::parse_queue_error(&v) {
+                            failed = Some(queue.message.clone());
+                            let ev = json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "rate_limit_error",
+                                    "message": queue.message,
+                                    "code": queue.code.to_string(),
+                                    "retry_after": queue.retry_after,
+                                }
+                            });
+                            yield Ok(Bytes::from(sse_event("error", &ev.to_string())));
+                            break 'stream;
+                        }
                         if let Some(message) = crate::api::openai::stream_error_message(&v) {
                             failed = Some(message.clone());
                             let ev = json!({"type": "error", "error": {"type": "api_error", "message": message}});
@@ -537,6 +562,7 @@ fn anthropic_stream_body(
         }
 
         let latency = started.elapsed().as_millis() as u64;
+        let metrics = crate::upstream::usage_metrics(usage.as_ref());
         state.record_request(RequestRecord {
             at: now_ms(),
             model: model.clone(),
@@ -548,6 +574,10 @@ fn anthropic_stream_body(
             latency_ms: latency,
             prompt_tokens: input_tokens,
             completion_tokens: output_tokens,
+            credit: metrics.credit,
+            cache_hit_tokens: metrics.cache_hit_tokens,
+            cache_miss_tokens: metrics.cache_miss_tokens,
+            cache_write_tokens: metrics.cache_write_tokens,
             error: failed,
         }).await;
     };

@@ -21,12 +21,16 @@ endpoint = "https://copilot.tencent.com"
 login_endpoint = "https://www.workbuddy.cn"
 timeout_secs = 600
 connect_timeout_secs = 20
-user_agent = "WorkBuddy/5.5.6 (CLI/2.137.1)"
-product_version = "5.5.6"
-# 上游渠道审批字段；默认值与 WorkBuddy 桌面端官方 CLI 构建一致。
-product_type = "WorkBuddy"
+user_agent = "WorkBuddy/5.11.8 WorkBuddy/5.11.8 CLI/2.176.0"
+product_version = "5.11.8"
+# 上游渠道审批字段；默认值与 WorkBuddy 桌面端 5.11.8 的真实请求一致
+# （X-Product 取 deploymentType，SaaS 部署为 SaaS）。
+product_type = "SaaS"
 ide_type = "WorkBuddy"
 ide_name = "WorkBuddy"
+# X-Client-Platform / X-Client-Product（桌面端 client-identity 拦截器）。
+client_platform = "linux"
+client_product = "workbuddy-desktop"
 
 [rotation]
 # 调度策略：round_robin | least_recent | weighted
