@@ -20,15 +20,14 @@
 //! survives the gateway: roles are folded onto `system`, and signatures are
 //! replaced with neutral equivalents that keep the instruction's meaning.
 //!
-//! It also removes reasoning fields that clients echo back inside assistant
-//! messages (`reasoning_content`, `reasoning`, ...). Chat Completions has no
-//! such input field: the strict upstream drops it, while a gateway that
-//! accepts it treats the previous turn's chain of thought as visible assistant
-//! text. Clients resend the whole transcript, so a long session accumulates
-//! those fields and the model starts imitating them — the reasoning leaks into
-//! ordinary answers and crowds out the real context. Replayed reasoning is
-//! dropped here for the same reason the Anthropic and Responses adapters drop
-//! thinking items: it is transport metadata, not part of the conversation.
+//! It also normalizes reasoning fields that clients echo back inside assistant
+//! messages (`reasoning_content`, `reasoning`, ...). The gateway accepts a
+//! single `reasoning_content` string as historical model context, but clients
+//! often replay the same text through several aliases, as structured content
+//! parts, or as stale duplicates of an earlier assistant turn. Those copies
+//! waste context and make the model imitate its old narration. The sanitizer
+//! therefore keeps one normalized string, removes empty/duplicate copies, and
+//! leaves ordinary assistant text untouched.
 
 use serde_json::{json, Value};
 
@@ -69,21 +68,27 @@ fn fold_developer_role(messages: &mut [Value]) -> usize {
     changed
 }
 
-/// Remove reasoning fields replayed inside assistant messages.
+/// Fields clients use to replay historical reasoning.
+const REPLAYED_REASONING_FIELDS: &[&str] = &[
+    "reasoning_content",
+    "reasoning",
+    "reasoning_details",
+    "thinking",
+    "thinking_blocks",
+];
+
+/// Normalize historical reasoning in assistant messages.
 ///
-/// Returns the number of messages rewritten. Only assistant messages are
-/// touched: a user or tool message that happens to carry such a key is data,
-/// not replay metadata.
-fn strip_replayed_reasoning(messages: &mut [Value]) -> usize {
-    const REPLAYED_FIELDS: &[&str] = &[
-        "reasoning_content",
-        "reasoning",
-        "reasoning_details",
-        "thinking",
-        "thinking_blocks",
-    ];
+/// Chat Completions accepts `reasoning_content` as model context. Other client
+/// spellings are folded into that one field, duplicate/empty copies are
+/// removed, and content-array thinking parts become visible assistant text
+/// only once. Returns the number of messages rewritten.
+fn normalize_replayed_reasoning(messages: &mut [Value]) -> usize {
     let mut changed = 0;
+    let mut seen: Vec<String> = Vec::new();
+
     for msg in messages.iter_mut() {
+        let before = msg.clone();
         let Some(obj) = msg.as_object_mut() else {
             continue;
         };
@@ -94,44 +99,119 @@ fn strip_replayed_reasoning(messages: &mut [Value]) -> usize {
         if !is_assistant {
             continue;
         }
-        let mut touched = false;
-        for field in REPLAYED_FIELDS {
-            if obj.remove(*field).is_some() {
-                touched = true;
+
+        let mut pieces: Vec<String> = Vec::new();
+        for field in REPLAYED_REASONING_FIELDS {
+            if let Some(value) = obj.remove(*field) {
+                collect_reasoning_text(value, Some(*field), &mut pieces);
             }
         }
-        // Compatible clients also replay the chain of thought as content
-        // parts (`{"type":"thinking",...}`) rather than a top-level field.
-        // Leaving them in the array sends the full reasoning upstream again,
-        // which is exactly what the top-level strip is meant to prevent.
+
+        let mut removed_parts = false;
         if let Some(content) = obj.get_mut("content") {
-            if strip_reasoning_parts(content) {
-                touched = true;
+            removed_parts = extract_reasoning_parts(content, &mut pieces);
+        }
+
+        let mut unique = Vec::new();
+        for piece in pieces {
+            let text = piece.trim();
+            if text.is_empty() || seen.iter().any(|old| old == text) {
+                continue;
+            }
+            if !unique.iter().any(|old: &String| old == text) {
+                seen.push(text.to_string());
+                unique.push(text.to_string());
             }
         }
-        if touched {
+
+        if !unique.is_empty() {
+            obj.insert("reasoning_content".into(), Value::String(unique.join("\n")));
+        }
+
+        // A reasoning-only assistant message still needs a valid content slot.
+        if obj.get("content").is_none() && obj.get("tool_calls").is_none() {
+            obj.insert("content".into(), Value::String(String::new()));
+        }
+
+        if removed_parts || Value::Object(obj.clone()) != before {
             changed += 1;
         }
     }
     changed
 }
 
-/// Drop reasoning-shaped parts from an assistant `content` array.
+fn collect_reasoning_text(value: Value, hint: Option<&str>, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let placeholder_only =
+                hint == Some("reasoning_details") && text.eq_ignore_ascii_case("reasoning.text");
+            if !placeholder_only {
+                out.push(text);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_reasoning_text(item, hint, out);
+            }
+        }
+        Value::Object(obj) => {
+            // Structured providers repeat a copy under several aliases. Prefer
+            // the first payload field and fall back only when it is empty.
+            let mut collected = false;
+            for key in ["text", "thinking", "reasoning", "content"] {
+                if let Some(value) = obj.get(key).cloned() {
+                    let usable = match &value {
+                        Value::Null => false,
+                        Value::String(s) => !s.trim().is_empty(),
+                        _ => true,
+                    };
+                    if usable {
+                        collect_reasoning_text(value, Some(key), out);
+                        collected = true;
+                        break;
+                    }
+                }
+            }
+            if !collected {
+                for key in ["summary", "parts"] {
+                    if let Some(value) = obj.get(key).cloned() {
+                        collect_reasoning_text(value, Some(key), out);
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Move recognizable reasoning parts out of an assistant content array.
 ///
-/// Only well-known part types are removed; text, image and tool parts are
-/// untouched, and a non-array content is left exactly as it was.
-fn strip_reasoning_parts(content: &mut Value) -> bool {
+/// Chat Completions does not understand `thinking` content parts, so the
+/// plain text is folded into the top-level `reasoning_content` field by the
+/// caller and the part itself is removed. Non-reasoning parts retain their
+/// order and shape.
+fn extract_reasoning_parts(content: &mut Value, out: &mut Vec<String>) -> bool {
     let Value::Array(parts) = content else {
         return false;
     };
     let before = parts.len();
     parts.retain(|part| {
-        !matches!(
-            part.get("type").and_then(Value::as_str),
-            Some("thinking" | "reasoning" | "reasoning_text" | "redacted_thinking")
-        )
+        if is_reasoning_part(part) {
+            collect_reasoning_text(part.clone(), None, out);
+            false
+        } else {
+            true
+        }
     });
     parts.len() != before
+}
+
+fn is_reasoning_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("thinking" | "reasoning" | "reasoning_text" | "redacted_thinking" | "summary_text")
+    )
 }
 
 /// Byte offset of the first ASCII-case-insensitive occurrence of `needle`.
@@ -205,14 +285,14 @@ pub struct SanitizeReport {
     pub developer_roles: usize,
     /// String leaves whose signature text was rewritten.
     pub scrubbed_strings: usize,
-    /// Assistant messages whose replayed reasoning fields were removed.
-    pub stripped_reasoning: usize,
+    /// Assistant messages whose replayed reasoning was normalized.
+    pub normalized_reasoning: usize,
 }
 
 impl SanitizeReport {
     /// Whether the request was left byte-identical.
     pub fn is_noop(&self) -> bool {
-        self.developer_roles == 0 && self.scrubbed_strings == 0 && self.stripped_reasoning == 0
+        self.developer_roles == 0 && self.scrubbed_strings == 0 && self.normalized_reasoning == 0
     }
 }
 
@@ -228,7 +308,7 @@ pub fn sanitize_chat_body(body: &mut Value) -> SanitizeReport {
 
     if let Some(messages) = obj.get_mut("messages").and_then(Value::as_array_mut) {
         report.developer_roles = fold_developer_role(messages);
-        report.stripped_reasoning = strip_replayed_reasoning(messages);
+        report.normalized_reasoning = normalize_replayed_reasoning(messages);
         // Only message content is signature-scrubbed: that is where agent
         // system prompts and turns live. Scrubbing the whole body would also
         // rewrite caller tool schemas, which the gateway accepts untouched.
@@ -489,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_reasoning_is_not_sent_upstream() {
+    fn replayed_reasoning_is_folded_into_one_canonical_field() {
         let mut b = body(json!([
             {
                 "role": "assistant",
@@ -501,8 +581,11 @@ mod tests {
             { "role": "user", "content": "next" }
         ]));
         let r = sanitize_chat_body(&mut b);
-        assert_eq!(r.stripped_reasoning, 1);
-        assert!(b["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(r.normalized_reasoning, 1);
+        assert_eq!(
+            b["messages"][0]["reasoning_content"],
+            json!("chain of thought")
+        );
         assert!(b["messages"][0].get("reasoning").is_none());
         assert!(b["messages"][0].get("reasoning_details").is_none());
         assert_eq!(b["messages"][0]["content"], "the answer");
@@ -510,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_reasoning_parts_are_not_sent_upstream() {
+    fn replayed_reasoning_parts_are_folded_into_the_canonical_field() {
         let mut b = body(json!([
             {
                 "role": "assistant",
@@ -524,11 +607,15 @@ mod tests {
             { "role": "user", "content": "next" }
         ]));
         let r = sanitize_chat_body(&mut b);
-        assert_eq!(r.stripped_reasoning, 1);
+        assert_eq!(r.normalized_reasoning, 1);
         let parts = b["messages"][0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1, "{parts:?}");
         assert_eq!(parts[0]["type"], json!("text"));
         assert_eq!(parts[0]["text"], json!("visible answer"));
+        assert_eq!(
+            b["messages"][0]["reasoning_content"],
+            json!("secret\nalso secret")
+        );
     }
 
     #[test]
@@ -551,9 +638,72 @@ mod tests {
         ]));
         let before = b.clone();
         let r = sanitize_chat_body(&mut b);
-        assert_eq!(r.stripped_reasoning, 0);
+        assert_eq!(r.normalized_reasoning, 0);
         assert!(r.is_noop());
         assert_eq!(b, before);
+    }
+
+    #[test]
+    fn empty_and_repeated_history_reasoning_is_removed() {
+        let mut b = body(json!([
+            {
+                "role": "assistant",
+                "content": "first",
+                "reasoning_content": "remember the call chain",
+                "thinking": "remember the call chain",
+                "thinking_blocks": [{"type": "thinking", "thinking": ""}]
+            },
+            {
+                "role": "assistant",
+                "content": "second",
+                "reasoning_content": "remember the call chain"
+            },
+            { "role": "user", "content": "next" }
+        ]));
+        let r = sanitize_chat_body(&mut b);
+        assert_eq!(r.normalized_reasoning, 2);
+        assert_eq!(
+            b["messages"][0]["reasoning_content"],
+            json!("remember the call chain")
+        );
+        assert!(b["messages"][0].get("thinking").is_none());
+        assert!(b["messages"][0].get("thinking_blocks").is_none());
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "a repeated stale copy should not double the prompt"
+        );
+    }
+
+    #[test]
+    fn canonical_reasoning_is_untouched() {
+        let mut b = body(json!([
+            {
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": "already canonical"
+            }
+        ]));
+        let before = b.clone();
+        let report = sanitize_chat_body(&mut b);
+        assert!(report.is_noop());
+        assert_eq!(b, before);
+    }
+
+    #[test]
+    fn structured_reasoning_details_is_counted_once() {
+        let mut b = body(json!([{
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_details": [{
+                "type": "reasoning.text",
+                "text": "one thought",
+                "thinking": "one thought",
+                "content": "one thought"
+            }]
+        }]));
+        let report = sanitize_chat_body(&mut b);
+        assert_eq!(report.normalized_reasoning, 1);
+        assert_eq!(b["messages"][0]["reasoning_content"], "one thought");
     }
 
     #[test]

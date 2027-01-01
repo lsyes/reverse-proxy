@@ -181,7 +181,7 @@ export WORKBUDDY_API_KEY="sk-wb-..."
 - 否则用客户端显式声明的会话标识（`x-session-id`、`x-claude-code-session-id`、`x-opencode-session`，或请求体里的 `session_id` / `prompt_cache_key` / `conversation_id`）派生一个稳定的 UUID，让同一会话的各轮落在同一条上游对话里；
 - 两者都没有时**每个请求生成新的 UUID**。绝不能按账号派生——那会把主代理、子代理和所有客户端的对话拼成一条，另一条对话的思考过程可能回灌进来，上下文也会随运行时间无限增长。请求/消息 ID 每次上游调用重新生成，账号重试时保持不变。
 
-另一处上下文卫生：客户端会把上一轮 assistant 消息里的 `reasoning_content` / `reasoning` 等字段原样带回。Chat Completions 没有这些输入字段，上游要么丢弃，要么把它当成可见的 assistant 文本——长会话里思维链会越积越多，模型开始模仿这种“边想边说”的格式。代理在发出前统一剥离这些回放字段（`src/sanitize.rs`），包括 `content` 数组里 `type` 为 `thinking` / `reasoning` / `reasoning_text` / `redacted_thinking` 的 part；Anthropic 与 Responses 适配层本来就会丢弃 thinking item。
+另一处上下文卫生：客户端会把上一轮 assistant 消息里的 `reasoning_content` / `reasoning` / `thinking` 等字段原样带回。代理把它们统一折叠成单份 `reasoning_content`，同时清掉空文本、跨轮重复副本和 `content` 数组里的 `thinking` / `reasoning` / `reasoning_text` / `redacted_thinking` / `summary_text` part，既保留模型的历史思考，也避免长会话里同一段思维链越积越多。Responses 输入里的 `reasoning` item 会取其 summary 合并进会话历史中的 assistant 消息；Anthropic 输入里的 thinking block 进入标准 chat 消息前同样会归一化，不把签名当正文回放。
 
 ## 账号轮询与令牌刷新
 

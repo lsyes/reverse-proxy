@@ -210,7 +210,7 @@ async fn response_impl(
         tracing::debug!(
             developer_roles = sanitized.developer_roles,
             scrubbed_strings = sanitized.scrubbed_strings,
-            stripped_reasoning = sanitized.stripped_reasoning,
+            normalized_reasoning = sanitized.normalized_reasoning,
             model = %model,
             "rewrote responses request for upstream channel compatibility"
         );
@@ -590,14 +590,132 @@ fn push_input_item(item: &Value, messages: &mut Vec<Value>, pending_images: &mut
                 }
             }
         }
-        // Reasoning items are upstream-specific state; nothing to replay.
-        "reasoning" => {}
+        "reasoning" => {
+            let text = reasoning_item_text(obj);
+            if !text.is_empty() {
+                append_reasoning(messages, &text);
+            }
+        }
         _ => {
             if let Some(text) = obj.get("text").and_then(Value::as_str) {
                 messages.push(json!({"role": "user", "content": text}));
             }
         }
     }
+}
+
+/// Extract the plain text of a Responses `reasoning` item.
+///
+/// Codex replays `{"type":"reasoning","summary":[{"type":"summary_text",...}]}`
+/// on later turns. Folding that text into the preceding assistant message's
+/// `reasoning_content` preserves the model's historical thoughts without
+/// creating a message-role sequence the chat endpoint rejects.
+fn reasoning_item_text(obj: &Map<String, Value>) -> String {
+    let mut pieces = Vec::new();
+    for key in ["summary", "content", "text"] {
+        if let Some(value) = obj.get(key) {
+            collect_reasoning_text(value, &mut pieces);
+            if !pieces.is_empty() {
+                break;
+            }
+        }
+    }
+    pieces.join("\n")
+}
+
+fn collect_reasoning_text(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_reasoning_text(item, out);
+            }
+        }
+        Value::Object(obj) => {
+            for key in ["text", "thinking", "reasoning", "content"] {
+                if let Some(value) = obj.get(key) {
+                    let before = out.len();
+                    collect_reasoning_text(value, out);
+                    let useful = out[before..].iter().any(|piece| !piece.trim().is_empty());
+                    while out.len() > before && out.last().is_some_and(|s| s.trim().is_empty()) {
+                        out.pop();
+                    }
+                    if useful {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn append_reasoning(messages: &mut Vec<Value>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let duplicate = messages
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .is_some_and(|m| {
+            m.get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_some_and(|existing| existing.split("\n\n").any(|old| old == text))
+        });
+    if duplicate {
+        return;
+    }
+    if let Some(last) = messages.last_mut().and_then(Value::as_object_mut) {
+        if last.get("role").and_then(Value::as_str) == Some("assistant") {
+            let existing = last
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if existing.is_empty() {
+                last.insert("reasoning_content".into(), Value::String(text.to_string()));
+            } else {
+                last.insert(
+                    "reasoning_content".into(),
+                    Value::String(format!("{existing}\n\n{text}")),
+                );
+            }
+            return;
+        }
+        if last.get("role").and_then(Value::as_str) == Some("user") {
+            messages.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "reasoning_content": text,
+            }));
+            return;
+        }
+    }
+    if let Some(last) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .and_then(Value::as_object_mut)
+    {
+        let existing = last
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if existing.is_empty() {
+            last.insert("reasoning_content".into(), Value::String(text.to_string()));
+        } else {
+            last.insert(
+                "reasoning_content".into(),
+                Value::String(format!("{existing}\n\n{text}")),
+            );
+        }
+        return;
+    }
+    messages.push(json!({
+        "role": "assistant",
+        "content": Value::Null,
+        "reasoning_content": text,
+    }));
 }
 
 /// Append one tool invocation to the assistant turn being rebuilt from history.
@@ -1805,6 +1923,69 @@ mod tests {
         let messages = build_messages(body.as_object().unwrap(), None).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replays_historical_reasoning_items_without_duplicate_text() {
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix"}]},
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "trace the call chain"}]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "patched"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [{"type": "summary_text", "text": "trace the call chain"}]
+                },
+                {
+                    "type": "function_call",
+                    "name": "shell",
+                    "arguments": "{}",
+                    "call_id": "call_1"
+                }
+            ]
+        });
+        let messages = build_messages(body.as_object().unwrap(), None).unwrap();
+        let reasoning: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m.get("reasoning_content").and_then(Value::as_str))
+            .collect();
+        assert_eq!(reasoning, vec!["trace the call chain"]);
+        assert!(messages
+            .iter()
+            .any(|m| { m.get("content") == Some(&Value::String("patched".into())) }));
+        assert!(messages.iter().any(|m| {
+            m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| calls[0]["function"]["name"] == "shell")
+        }));
+    }
+
+    #[test]
+    fn continuation_nudge_survives_reasoning_replay() {
+        let body = json!({
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "finish it"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "keep going"}]}
+            ],
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]
+        });
+        let messages = build_messages(body.as_object().unwrap(), None).unwrap();
+        assert!(messages.iter().any(|m| {
+            m.get("role").and_then(Value::as_str) == Some("system")
+                && m.get("content").and_then(Value::as_str) == Some(CONTINUATION_NUDGE)
+        }));
+        assert!(messages
+            .iter()
+            .any(|m| m.get("reasoning_content").and_then(Value::as_str) == Some("keep going")));
     }
 
     #[test]

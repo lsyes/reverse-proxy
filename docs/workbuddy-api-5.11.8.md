@@ -127,7 +127,7 @@ WorkBuddy 5.11.8 仍然只有一个推理入口 **`POST /v2/chat/completions`**�
 | `extra_vars` | `{ "growthEvent": "...", "initiator": "user"\|"agent" }` | 桌面端/CLI 的运行时附加信息；`initiator` 由最后一条 user 消息的标记推断 |
 | `store` / `text.verbosity` 等 | 标准 Responses 字段 | 仅在模型配置 `api` 指向 OpenAI Responses 时出现（自定义模型），WorkBuddy 自营网关不用 |
 
-> 代理现状：`src/sanitize.rs` 的 `apply_chat_defaults()` 在三条协议路由（OpenAI / Anthropic / Responses）都会补齐 5.11.8 客户端字段：`cache_retention=long`（除非调用方给了 `short`）、模型支持 reasoning 或带 `reasoning_effort` 时 `reasoning_summary=auto`、`extra_vars.initiator`（按最后一条消息推断 `user`/`agent`）；`reasoning_effort` 会归一化，未知值丢弃而不是转发。`stream_options` 仍主动删除（上游不接受，usage 由终帧自带）。
+> 代理现状：`src/sanitize.rs` 的 `apply_chat_defaults()` 在三条协议路由（OpenAI / Anthropic / Responses）都会补齐 5.11.8 客户端字段：`cache_retention=long`（除非调用方给了 `short`）、模型支持 reasoning 或带 `reasoning_effort` 时 `reasoning_summary=auto`、`extra_vars.initiator`（按最后一条消息推断 `user`/`agent`）；`reasoning_effort` 会归一化，未知值丢弃而不是转发。同一文件还会把历史思考归一化成单份 `reasoning_content` 并去掉空/重复副本；`stream_options` 仍主动删除（上游不接受，usage 由终帧自带）。
 
 ### 2.2 流式响应与 usage
 

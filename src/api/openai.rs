@@ -167,7 +167,7 @@ async fn chat_impl(
         tracing::debug!(
             developer_roles = sanitized.developer_roles,
             scrubbed_strings = sanitized.scrubbed_strings,
-            stripped_reasoning = sanitized.stripped_reasoning,
+            normalized_reasoning = sanitized.normalized_reasoning,
             model = %model,
             "rewrote request for upstream channel compatibility"
         );

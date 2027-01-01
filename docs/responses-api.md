@@ -372,7 +372,7 @@ Codex 每轮都带全量 `input`，所以对本项目几乎无感；但 Agents S
 
 上游侧的“会话”由请求头 `X-Conversation-ID` 标识，与本层的 `previous_response_id` 是两套东西：官方客户端一次会话复用一个 ID，一个账号下的不同会话必须区分开。代理优先转发客户端自带的 `X-Conversation-*`，其次用显式会话标识（`x-session-id` / `prompt_cache_key` / `session_id` 等）派生，两者都没有时每个请求生成新 ID；请求/消息 ID 每次上游调用重新生成，账号重试时保持不变。绝不能按账号生成会话 ID——那会把主代理、子代理和所有客户端拼成一条对话，是长会话里思维链串味和上下文膨胀的温床。
 
-回放的 `reasoning_content` / `reasoning` 字段也会在出站前剥离（`src/sanitize.rs`）：Chat Completions 没有这些输入字段，严格的上游直接丢弃，宽松的上游会把上一轮思维链当成 assistant 正文，长会话里越积越多，模型于是开始模仿“边想边说”的输出。
+回放的 `reasoning_content` / `reasoning` / `thinking` 字段会在出站前归一化（`src/sanitize.rs`）：同一段历史思考只保留一份 `reasoning_content`，空文本、跨轮重复副本以及 `content` 数组里的 thinking/reasoning part 会被清掉；Responses 输入里的 `reasoning` item 则把 summary 合并进历史 assistant 消息。这样既能把模型之前的思考作为上下文回传，又不会让长会话里同一段思维链越积越多。
 
 局限与改进方向（借鉴 codex-shim / codeMUX）：
 

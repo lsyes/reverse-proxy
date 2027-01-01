@@ -119,7 +119,7 @@ async fn messages_impl(
     if !sanitized.is_noop() {
         tracing::debug!(
             scrubbed_strings = sanitized.scrubbed_strings,
-            stripped_reasoning = sanitized.stripped_reasoning,
+            normalized_reasoning = sanitized.normalized_reasoning,
             model = %model,
             "rewrote anthropic-derived request for upstream channel compatibility"
         );
