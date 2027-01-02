@@ -1,6 +1,6 @@
 [package]
 name = "workbuddy-proxy"
-version = "0.3.0"
+version = "0.3.2"
 edition = "2021"
 description = "OpenAI/Anthropic compatible reverse proxy for WorkBuddy with multi-account rotation"
 license = "GPL-3.0-or-later"
