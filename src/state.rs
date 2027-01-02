@@ -1218,6 +1218,16 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Whether the catalogue marks this model as accepting image parts.
+    ///
+    /// Unknown models stay optimistic (return `true`) so a temporary catalogue
+    /// miss never strips screenshots from a capable model. An explicit
+    /// `supportsImages: false` is the only signal that triggers text fallback.
+    pub async fn model_supports_images(&self, model: &str) -> bool {
+        let (models, _) = self.models().await;
+        crate::api::responses::model_supports_images_from_catalogue(&models, model)
+    }
+
     // ------------------------------------------------------------- local auth
 
     pub async fn local_auth_path(&self) -> Option<PathBuf> {

@@ -44,8 +44,13 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/models/{id}", get(openai::get_model))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .route("/v1/responses", post(responses::create))
+        .route("/v1/v1/responses", post(responses::create))
         .route(
             "/v1/responses/{id}",
+            get(responses::get).delete(responses::delete),
+        )
+        .route(
+            "/v1/v1/responses/{id}",
             get(responses::get).delete(responses::delete),
         )
         .route("/v1/messages", post(anthropic::messages))
@@ -177,6 +182,17 @@ pub async fn auth(State(state): State<SharedState>, req: Request, next: Next) ->
     if is_public(path) {
         return next.run(req).await;
     }
+    if is_responses_websocket(&req) {
+        return ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            "invalid_request_error",
+            "Responses WebSocket transport is not supported; use HTTP SSE streaming",
+        )
+        .into_response();
+    }
+    // Some backwards-compatible clients are configured with a base URL that
+    // already ends in `/v1` and therefore hit `/v1/v1/responses`. Preserve the
+    // same auth gate for the alias instead of letting it fall through to 404.
     let bearer = bearer_token(req.headers());
     let api_key = req
         .headers()
@@ -222,6 +238,20 @@ pub async fn auth(State(state): State<SharedState>, req: Request, next: Next) ->
     }
 
     next.run(req).await
+}
+
+fn is_responses_websocket(req: &Request) -> bool {
+    let path = req.uri().path();
+    let websocket = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    websocket
+        && (path == "/v1/responses"
+            || path == "/v1/v1/responses"
+            || path.starts_with("/v1/responses/")
+            || path.starts_with("/v1/v1/responses/"))
 }
 
 fn is_public(path: &str) -> bool {
@@ -314,6 +344,20 @@ mod tests {
         assert!(is_public("/admin/api/login"));
         assert!(!is_public("/admin/api/overview"));
         assert!(!is_public("/v1/messages"));
+    }
+
+    #[test]
+    fn websocket_upgrade_is_detected_only_for_responses_routes() {
+        let mut req = Request::builder()
+            .uri("/v1/responses")
+            .header(header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        assert!(is_responses_websocket(&req));
+        *req.uri_mut() = Uri::from_static("/v1/v1/responses");
+        assert!(is_responses_websocket(&req));
+        *req.uri_mut() = Uri::from_static("/v1/chat/completions");
+        assert!(!is_responses_websocket(&req));
     }
 
     #[test]

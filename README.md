@@ -61,7 +61,7 @@ env_key = "WORKBUDDY_API_KEY"
 export WORKBUDDY_API_KEY="sk-wb-..."
 ```
 
-支持 `instructions` / `input`、函数工具、`custom` 工具、图片、推理、`previous_response_id` 和完整流式事件。请求带工具时默认注入续跑约束，避免编码代理只回复文字就提前结束；设置 `WB_RESPONSES_NUDGE=0` 可关闭。响应不会持久化，实现细节见 [docs/responses-api.md](docs/responses-api.md)。
+支持 `instructions` / `input`、函数/自定义/namespace 工具、图片降级、推理、SQLite 持久化的 `previous_response_id`、keepalive、`response.incomplete` 和完整流式事件。请求带工具时默认注入续跑约束，避免编码代理只回复文字就提前结束；设置 `WB_RESPONSES_NUDGE=0` 可关闭。实现细节见 [docs/responses-api.md](docs/responses-api.md)。
 
 ## 配置
 

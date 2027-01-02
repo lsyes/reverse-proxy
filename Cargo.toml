@@ -18,9 +18,11 @@ http = "1.5"
 mime_guess = "2.0.5"
 rand = "0.10.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "gzip", "brotli", "deflate", "rustls", "query"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-embed = { version = "8.13.0", features = ["debug-embed"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2"
 tower-http = { version = "0.7", features = ["cors"] }

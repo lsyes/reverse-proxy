@@ -55,7 +55,7 @@ POST /v1/responses                    responses::create                  POST /v
 | `instructions` | `messages[0] = {role:"system"}` | 空串丢弃；客户端系统提示通常放这里 |
 | `input: "文本"` | `{role:"user", content:"文本"}` | 简写形式 |
 | `input: [item...]` | 逐项展开 | 见 2.2 |
-| `max_output_tokens` | `max_tokens` | o 系列模型要改 `max_completion_tokens`（本项目未做，见第 8 节） |
+| `max_output_tokens` | `max_tokens` / `max_completion_tokens` | o 系列模型自动改用 `max_completion_tokens` |
 | `text.format` | `response_format` | `json_schema` / `json_object` 两种 |
 | `temperature` / `top_p` / `user` / `parallel_tool_calls` | 同名 | 原样透传 |
 | `tools[]` | `tools[]` | 必须重排结构，见第 3 节 |
@@ -107,7 +107,7 @@ if chat_tools.is_empty() {
 }
 ```
 
-本项目在 `response_impl` 里已经做到"空数组不插入 `tools`"，但 `tool_choice` 是无条件转发的——如果 `convert_tools` 把工具全过滤光了，这里会漏一个 `tool_choice`。属于待修项（第 8 节）。
+`response_impl` 在 `tools` 为空时不发送 `tools`、`tool_choice` 和 `parallel_tool_calls`；`tool_choice` 指向未声明/被过滤工具时也会丢弃，避免上游 400。
 
 ---
 
@@ -119,10 +119,10 @@ if chat_tools.is_empty() {
 |---|---|---|---|---|
 | `function` | `tools[].function` | `function_call` | `function_call_arguments.*` | ✅ |
 | `custom` | 只收一个 `input: string` 的 function | `custom_tool_call` | `custom_tool_call_input.*` | ✅ |
-| `namespace` | 展平成 `ns__tool` 的 function | `function_call` + `namespace` 字段 | `function_call_arguments.*` | ❌ 整包丢弃 |
-| `tool_search` | 代理 function `tool_search` | `tool_search_call` | `function_call_arguments.*` | ❌ |
-| `local_shell` | function | `local_shell_call` | 同 function | 半（请求侧认，回包退化成 `function_call`） |
-| `web_search` / `computer_use` | function | `web_search_call` / `computer_call` | 同 function | ❌ |
+| `namespace` | 展平成 `ns__tool` 的 function | `function_call` + `namespace` 字段 | `function_call_arguments.*` | ✅ |
+| `tool_search` | 代理 function `tool_search` | `tool_search_call` | `function_call_arguments.*` | ✅（代理） |
+| `local_shell` | function | `local_shell_call` | 同 function | ✅ |
+| `web_search` / `computer_use` | function | `web_search_call` / `computer_call` | 同 function | ✅（代理） |
 
 `namespace` 是 Codex 给每个 MCP server 建的分组，子代理工具走 `collaboration` 命名空间。**把 namespace 整包丢掉 = 客户端的全部 MCP 工具凭空消失**，模型只会在文本里"假装调用"。
 
@@ -181,7 +181,7 @@ Codex 只认 custom_tool_call，静默丢弃 → 文件没变
 
 用户视角就是"它只会讲、不会改""改一半就停"。**症状在客户端，根因在工具类型**。
 
-### 3.4 namespace 展开的正确做法（待实现）
+### 3.4 namespace 展开
 
 ```rust
 // 请求侧
@@ -360,12 +360,12 @@ let mut seen: BTreeMap<(String, String), ()> = BTreeMap::new();
 
 Codex 每轮都带全量 `input`，所以对本项目几乎无感；但 Agents SDK、部分客户端依赖 `previous_response_id`。
 
-本层实现（`HISTORY_LIMIT = 64`，进程内 `Mutex<VecDeque<(id, messages)>>`）：
+本层实现（内存热缓存 `HISTORY_LIMIT = 64` + `response_store.sqlite`，重启后仍可按 response id 回放）：
 
 ```
 无 input + 有 previous      → messages = history(previous)
 有 input + 有 previous      → [system 前缀] + history(previous) + 新输入
-找不到 previous             → 忽略（不报错）
+找不到 previous（且未带 input）→ 404；带完整 input 时按内联历史继续
 ```
 
 拼接时要把"新请求的 system 前缀"提到最前面，否则 instructions 会被淹在历史里。
@@ -376,9 +376,9 @@ Codex 每轮都带全量 `input`，所以对本项目几乎无感；但 Agents S
 
 局限与改进方向（借鉴 codex-shim / codeMUX）：
 
-- 进程重启即失效 → 落 SQLite（`response_store.sqlite`），Codex 侧重启也能续。
+- 已持久化到 SQLite（`response_store.sqlite`），并按 30 天 / 2048 条上限清理；Codex 侧重启也能续。
 - 只按 response_id 索引 → 增加 `call_id → response_id` 反查，客户端只带 `*_call_output` 而不带 response_id 时也能补回 call item。
-- `GET /v1/responses/{id}` 目前恒 404（明确告知不持久化），比返回空壳更安全。
+- `GET /v1/responses/{id}` 仍返回 404（历史仅用于内部续接，不暴露完整响应对象）。
 
 ---
 
@@ -477,18 +477,18 @@ CODEX_HOME=/path/to/codex-a codex exec --json -s workspace-write --skip-git-repo
 
 | # | 缺口 | 症状 | 落点 | 参考做法 |
 |---|---|---|---|---|
-| 1 | `namespace` 工具被丢弃 | MCP 工具全不可用，模型假装调用 | `convert_tools` 展开 + `Call` 增加 namespace | `ns__tool` 扁平 + sha256 截 64（codeMUX） |
-| 2 | 无 keepalive | 长思考被客户端判超时 | `stream_body` 的 `while let` 里加定时分支，心跳发 `response.in_progress` | 空闲 15–30s 发一次；Codex 不认 SSE 注释，必须真事件 |
-| 3 | `finish_reason="length"` 未映射 | 输出被截断却报 `completed`，客户端以为说完了 | `stream_body` 收尾处判断 `agg.finish_reason` | 发 `response.incomplete` + `incomplete_details.reason="max_output_tokens"` |
-| 4 | `tool_choice` 可能指向已过滤工具 | 上游 400 | `response_impl` 里 tools 为空时删 `tool_choice` | codeMUX 的等价修法 |
-| 5 | `previous_response_id` 不持久 | 代理重启丢上下文 | 换 SQLite 存储 | codex-shim 的 `response_store.sqlite` |
-| 6 | o 系列模型 `max_tokens` 报错 | 400 | 模型名以 `o1/o3/o4` 开头时换 `max_completion_tokens` | codeMUX |
-| 7 | 不认 `/v1/v1/responses` | base_url 多带一层 `/v1` 就 404 | 加兼容路由 | 很多中转都这么兜 |
-| 8 | 图片发给纯文本模型 | 上游媒体错误 | 检测模型能力，降到文本占位符 | codeMUX 的 `applyMediaPrevention` |
-| 9 | WebSocket 传输未实现 | 客户端开 `responses_websocket` 后握手失败 | 至少返回明确 426/400，或实现 `response.create` + `response.interrupt` | codex-router PR #1004 |
+| 1 | ~~`namespace` 工具被丢弃~~ **已实现** | MCP 工具全不可用，模型假装调用 | `convert_tools` 展开 + `Call` 增加 namespace | `ns__tool` 扁平 + sha256 截 64（codeMUX） |
+| 2 | ~~无 keepalive~~ **已实现** | 长思考被客户端判超时 | `stream_body` 的 `while let` 里加定时分支，心跳发 `response.in_progress` | 空闲 15–30s 发一次；Codex 不认 SSE 注释，必须真事件 |
+| 3 | ~~`finish_reason="length"` 未映射~~ **已实现** | 输出被截断却报 `completed`，客户端以为说完了 | `stream_body` 收尾处判断 `agg.finish_reason` | 发 `response.incomplete` + `incomplete_details.reason="max_output_tokens"` |
+| 4 | ~~`tool_choice` 可能指向已过滤工具~~ **已实现** | 上游 400 | `response_impl` 里 tools 为空时删 `tool_choice` | codeMUX 的等价修法 |
+| 5 | ~~`previous_response_id` 不持久~~ **已实现** | 代理重启丢上下文 | 换 SQLite 存储 | codex-shim 的 `response_store.sqlite` |
+| 6 | ~~o 系列模型 `max_tokens` 报错~~ **已实现** | 400 | 模型名以 `o1/o3/o4` 开头时换 `max_completion_tokens` | codeMUX |
+| 7 | ~~不认 `/v1/v1/responses`~~ **已实现** | base_url 多带一层 `/v1` 就 404 | 加兼容路由 | 很多中转都这么兜 |
+| 8 | ~~图片发给纯文本模型~~ **已实现** | 上游媒体错误 | 检测模型能力，降到文本占位符 | codeMUX 的 `applyMediaPrevention` |
+| 9 | ~~WebSocket 传输未实现~~ **已实现明确拒绝** | 客户端开 `responses_websocket` 后握手失败 | 返回 `426 Upgrade Required` 并说明改用 HTTP SSE | codex-router PR #1004 |
 | 10 | ~~reasoning item 不完整~~ **已实现** | 原先 summary 事件的 `item_id` 指向 message item，且 output 里没有 reasoning item | `reasoning_item()` + `stream_body` 索引重排 | 见 4.3；不发 `encrypted_content` |
 
-### 8.1 namespace 桥接（#1，影响最大）
+### 8.1 namespace 桥接（#1，已实现）
 
 Codex 把每个 MCP server 的工具塞进一个 namespace 包：
 
@@ -531,9 +531,9 @@ if let Some(spec) = ctx.chat_to_spec.get(&call.name) {
 - **`Call.custom: bool` 建议升级为 enum**。加上 namespace 后就有三种回包形态，三四个并列 bool 很快会互相打架。
 - **name 冲突**：不同 namespace 下同名工具展平后靠前缀区分，但模型可能把 `mcp__docs__search` 抄错成 `search`。回包侧要做一次宽松匹配（去前缀再比），否则调用直接失效。
 
-### 8.2 keepalive（#2）
+### 8.2 keepalive（#2，已实现）
 
-`stream_body` 现在是纯 `while let Some(chunk) = upstream.next().await`，上游思考期间链路上一个字节都没有。加一个空闲计时分支即可：
+`stream_body` 已加入空闲计时分支，上游思考期间会周期性产出 `response.in_progress`：
 
 ```rust
 let mut last_event = Instant::now();
@@ -562,7 +562,7 @@ loop {
 - 不能用 `": keep-alive\n\n"` 注释行——很多实现这么写，但 Codex 的 idle 计时器只认真事件。
 - 已经产出过输出 item 后再发 `in_progress` 是安全的（客户端会忽略空 output），但**不要**在 `response.completed` 之后发。
 
-### 8.3 `incomplete`（#3）
+### 8.3 `incomplete`（#3，已实现）
 
 截断必须在协议上说清楚，否则客户端把半句话当最终答案：
 
